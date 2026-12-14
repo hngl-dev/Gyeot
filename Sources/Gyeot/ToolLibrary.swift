@@ -128,8 +128,10 @@ private struct ToolQuickView: View {
             }
             Divider()
             HStack {
-                Button("원래 앱 열기", systemImage: "arrow.up.right.square") { action { state.openApplication(p) } }
-                    .controlHover(.capsule)
+                if p != .grok {
+                    Button("원래 앱 열기", systemImage: "arrow.up.right.square") { action { state.openApplication(p) } }
+                        .controlHover(.capsule)
+                }
                 Spacer()
                 Button("CLI 열기", systemImage: "terminal") { action { state.openTerminal(p) } }.controlHover(.capsule)
             }.controlSize(.small).buttonStyle(.glass)
@@ -159,8 +161,9 @@ struct ToolLibrary: View {
     private var kinds: [IntegrationKind] {
         IntegrationKind.allCases.filter { kind in
             switch kind {
-            case .app: return p != .agy
+            case .app: return p == .codex || p == .claude
             case .agent: return p == .claude
+            case .plugin: return p != .cursor
             default: return true
             }
         }
@@ -264,7 +267,9 @@ struct ToolLibrary: View {
             Text("원래 앱과 CLI는 별도 세션으로 열립니다.").font(.caption).foregroundStyle(.secondary)
             Spacer()
             if p == .agy { Button("IDE") { state.openApplication(p, ide: true) }.controlHover(.capsule) }
-            Button("원래 앱", systemImage: "arrow.up.right.square") { state.openApplication(p) }.controlHover(.capsule)
+            if p != .grok {
+                Button("원래 앱", systemImage: "arrow.up.right.square") { state.openApplication(p) }.controlHover(.capsule)
+            }
             Button("CLI", systemImage: "terminal") { state.openTerminal(p) }.controlHover(.capsule)
         }.controlSize(.small).buttonStyle(.glass)
     }
@@ -315,7 +320,9 @@ private struct IntegrationRow: View {
                         })
                 ).labelsHidden().toggleStyle(.switch).controlSize(.small).controlHover()
                     .disabled(!item.enabled).help("패널에서 다음 요청부터 적용")
-            } else if (p == .agy || p == .claude) && (item.kind == .mcp || item.kind == .plugin) {
+            } else if ((p == .agy || p == .grok) && (item.kind == .mcp || item.kind == .plugin))
+                || (p == .claude && item.kind == .plugin) || (p == .cursor && item.kind == .mcp)
+            {
                 Button(item.enabled ? "원본에서 끄기" : "원본에서 켜기") { state.originalSwitch(item, p) }.controlHover(.capsule)
                     .controlSize(.small).disabled(state.checkingTools.contains(p))
             }
@@ -381,7 +388,9 @@ private struct SharedLibrary: View {
                                     .controlHover(.capsule)
                                     .controlSize(.small)
                             }
-                            HStack(spacing: 15) {
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 112), alignment: .leading)], spacing: 10
+                            ) {
                                 ForEach(Provider.allCases.filter { !entry.fromCodex || $0 != .codex }) { p in
                                     Toggle(
                                         p.rawValue,
@@ -401,7 +410,6 @@ private struct SharedLibrary: View {
                                             })
                                     ).toggleStyle(.switch).controlSize(.small).controlHover()
                                 }
-                                Spacer()
                             }
                             if entry.targets.isEmpty {
                                 Text("사용할 AI를 켜면 다음 요청부터 연결합니다.").font(.caption).foregroundStyle(.secondary)
@@ -440,7 +448,7 @@ struct AccessButton: View {
             entries: {
                 ToolAccess.levels.map { level in
                     var detail = level.explanation
-                    if level == .automatic, provider == .agy { detail = "조회와 검색은 허용하고 그 밖의 요청은 직접 확인합니다." }
+                    if level == .automatic, provider.usesACP { detail = "조회와 검색은 허용하고 그 밖의 요청은 직접 확인합니다." }
                     return MenuEntry(level.title, level.symbol, detail: detail, checked: level == selected) {
                         state.changeToolAccess(level, provider: provider)
                     }

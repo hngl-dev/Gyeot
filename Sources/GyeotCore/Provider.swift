@@ -93,6 +93,103 @@ public struct Model: Identifiable, Equatable, Sendable {
         }
         return rows
     }
+    static func grok(_ initializeResult: Obj) -> [Model] {
+        guard let meta = initializeResult["_meta"] as? Obj,
+            let state = meta["modelState"] as? Obj,
+            let entries = state["availableModels"] as? [Obj]
+        else { return [] }
+        let current = state["currentModelId"] as? String
+        let order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        return entries.compactMap { item in
+            guard let id = item["modelId"] as? String, !id.isEmpty else { return nil }
+            let name = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let itemMeta = item["_meta"] as? Obj
+            let rawEfforts = (itemMeta?["reasoningEfforts"] as? [Obj] ?? []).compactMap {
+                $0["id"] as? String ?? $0["value"] as? String
+            }
+            let ordered = order.filter { rawEfforts.contains($0) } + rawEfforts.filter { !order.contains($0) }
+            var model = Model(id, (name?.isEmpty == false ? name! : id), ordered)
+            model.recommended = id == current
+            let defaultFromMeta = itemMeta?["reasoningEffort"] as? String
+            let defaultFromList = (itemMeta?["reasoningEfforts"] as? [Obj] ?? []).first {
+                $0["default"] as? Bool == true
+            }.flatMap { $0["id"] as? String ?? $0["value"] as? String }
+            if let effort = defaultFromMeta ?? defaultFromList, ordered.contains(effort) {
+                model.defaultEffort = effort
+            }
+            return model
+        }
+    }
+    public static func grokCLI(_ output: String) -> [Model] {
+        var rows = [Model]()
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("* ") || line.hasPrefix("- ") else { continue }
+            let body = line.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            guard let first = body.split(whereSeparator: \.isWhitespace).first else { continue }
+            let id = String(first)
+            guard id.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._-]*$"#, options: .regularExpression) != nil,
+                !rows.contains(where: { $0.id == id })
+            else { continue }
+            var model = Model(id, formatDisplayName(id), [])
+            model.recommended = line.hasPrefix("* ") || body.contains("(default)")
+            rows.append(model)
+        }
+        return rows
+    }
+    static func cursor(_ sessionResult: Obj) -> [Model] {
+        guard let models = sessionResult["models"] as? Obj,
+            let entries = models["availableModels"] as? [Obj]
+        else { return [] }
+        var rows = [Model]()
+        for item in entries {
+            guard let id = item["modelId"] as? String, !id.isEmpty,
+                !rows.contains(where: { $0.id == id })
+            else { continue }
+            let rawName = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? id
+            let display = rawName == "Auto" ? "Auto" : formatDisplayName(rawName)
+            var model = Model(id, display, [])
+            if id == "default[]" || rawName == "Auto" { model.recommended = true }
+            rows.append(model)
+        }
+        return rows
+    }
+    private static func formatDisplayName(_ raw: String) -> String {
+        if raw.contains(" ") { return raw }
+        let parts = raw.split(separator: "-").map(String.init)
+        guard !parts.isEmpty else { return raw }
+        var out = [String]()
+        var i = 0
+        while i < parts.count {
+            let token = parts[i]
+            let lower = token.lowercased()
+            if lower == "gpt" && i + 1 < parts.count {
+                out.append("GPT-" + parts[i + 1])
+                i += 2
+                continue
+            }
+            if lower == "glm" && i + 1 < parts.count {
+                out.append("GLM " + parts[i + 1].replacingOccurrences(of: "p", with: "."))
+                i += 2
+                continue
+            }
+            if lower == "deepseek" {
+                out.append("DeepSeek")
+            } else if token.allSatisfy({ $0.isNumber || $0 == "." }) {
+                if let prev = out.last, prev.allSatisfy({ $0.isNumber || $0 == "." }), !prev.contains("."),
+                    !token.contains(".")
+                {
+                    out[out.count - 1] = prev + "." + token
+                } else {
+                    out.append(token)
+                }
+            } else {
+                out.append(token.prefix(1).uppercased() + token.dropFirst())
+            }
+            i += 1
+        }
+        return out.joined(separator: " ")
+    }
     public func resolved(_ choice: Choice) throws -> Choice {
         guard choice.model == id, choice.effort.isEmpty || levels.contains(choice.effort) else {
             throw ConnectionError.unsupported
@@ -158,12 +255,17 @@ public struct SubagentInfo: Sendable, Equatable {
     public var title: String
     public var prompt: String
     public var model: String
-    public init(id: String, parentID: String? = nil, title: String, prompt: String = "", model: String = "") {
+    public var effort: String
+    public init(
+        id: String, parentID: String? = nil, title: String, prompt: String = "", model: String = "",
+        effort: String = ""
+    ) {
         self.id = id
         self.parentID = parentID
         self.title = title
         self.prompt = prompt
         self.model = model
+        self.effort = effort
     }
 }
 
@@ -178,16 +280,20 @@ public indirect enum ProviderEvent: Sendable {
     case messageBoundary
     case diff(String)
     case subagentStarted(SubagentInfo)
-    case subagentUpdate(id: String, title: String? = nil, prompt: String? = nil, model: String? = nil, remoteID: String? = nil)
+    case subagentUpdate(
+        id: String, title: String? = nil, prompt: String? = nil, model: String? = nil, effort: String? = nil,
+        remoteID: String? = nil)
     case subagentEvent(id: String, ProviderEvent)
     case subagentFinished(id: String, state: SubagentState, summary: String? = nil)
 }
 public struct Catalog: Sendable {
     public let models: [Model]
     public var error: ConnectionError?
-    public init(_ models: [Model] = [], _ error: ConnectionError? = nil) {
+    public var account: String?
+    public init(_ models: [Model] = [], _ error: ConnectionError? = nil, account: String? = nil) {
         self.models = models
         self.error = error
+        self.account = account
     }
 }
 
@@ -220,7 +326,7 @@ final class Child {
         var env = ProcessInfo.processInfo.environment.filter {
             [
                 "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "SHELL", "__CF_USER_TEXT_ENCODING",
-                "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+                "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GROK_HOME",
             ].contains($0.key)
         }
         env["PATH"] = ([url.deletingLastPathComponent().path] + ProviderClient.dirs).joined(separator: ":")
@@ -296,7 +402,8 @@ public final class ProviderClient: @unchecked Sendable {
             (try? FileManager.default.contentsOfDirectory(atPath: nvm))?.sorted {
                 $0.localizedStandardCompare($1) == .orderedDescending
             } ?? []
-        return [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] + versions.map { nvm + "/" + $0 + "/bin" }
+        return [home + "/.local/bin", home + "/.grok/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+            + versions.map { nvm + "/" + $0 + "/bin" }
             + [
                 "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS",
                 "/Applications/Codex.app/Contents/Resources", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
@@ -439,12 +546,87 @@ public final class ProviderClient: @unchecked Sendable {
             throw error
         }
     }
+    public static func isGrokAuthenticated(_ output: String) -> Bool {
+        let lower = output.lowercased()
+        guard !lower.contains("not authenticated"), !lower.contains("not signed in") else { return false }
+        return !Model.grokCLI(output).isEmpty
+    }
+    public static func isCursorAuthenticated(_ output: String) -> Bool {
+        let lower = output.lowercased()
+        guard !lower.contains("not logged in") else { return false }
+        return lower.contains("logged in")
+    }
+    public static func accountLabel(_ p: Provider, statusOutput: String, raw: Data = Data()) -> String? {
+        switch p {
+        case .claude:
+            if let d = try? JSONSerialization.jsonObject(with: raw) as? Obj {
+                if let email = d["email"] as? String, !email.isEmpty { return email }
+                if let method = d["authMethod"] as? String, !method.isEmpty { return method }
+            }
+            return nil
+        case .codex:
+            if let email = firstMatch(#"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#, in: statusOutput) { return email }
+            if let range = statusOutput.range(of: #"(?i)logged in using\s+([^\r\n]+)"#, options: .regularExpression) {
+                let text = statusOutput[range].replacingOccurrences(
+                    of: #"(?i)^logged in using\s+"#, with: "", options: .regularExpression
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty ? nil : text
+            }
+            return nil
+        case .agy:
+            if let email = firstMatch(#"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#, in: statusOutput) { return email }
+            return nil
+        case .grok:
+            if let email = firstMatch(#"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#, in: statusOutput) { return email }
+            if let range = statusOutput.range(
+                of: #"(?i)logged in with\s+([^\s\r\n]+)"#, options: .regularExpression)
+            {
+                let text = statusOutput[range].replacingOccurrences(
+                    of: #"(?i)^logged in with\s+"#, with: "", options: .regularExpression
+                ).trimmingCharacters(in: CharacterSet(charactersIn: ".,; \t\n\r"))
+                return text.isEmpty ? nil : text
+            }
+            return nil
+        case .cursor:
+            if let email = firstMatch(#"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#, in: statusOutput) { return email }
+            if let range = statusOutput.range(of: #"(?i)logged in as\s+([^\r\n]+)"#, options: .regularExpression) {
+                let text = statusOutput[range].replacingOccurrences(
+                    of: #"(?i)^logged in as\s+"#, with: "", options: .regularExpression
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty ? nil : text
+            }
+            return nil
+        }
+    }
+    public static func extractAuthURL(_ text: String) -> URL? {
+        guard let match = firstMatch(#"https://[^\s"'<>)\]]+"#, in: text) else { return nil }
+        let trimmed = match.trimmingCharacters(in: CharacterSet(charactersIn: ".,;"))
+        guard let url = URL(string: trimmed), url.scheme == "https", let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+    private static func firstMatch(_ pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+            let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+            let range = Range(match.range, in: text)
+        else { return nil }
+        return String(text[range])
+    }
+    public func logout(_ p: Provider) throws {
+        try limited(20) {
+            guard Self.binary(p) != nil else { throw ConnectionError.missing }
+            _ = try capture(p, p.logoutArgs)
+        }
+    }
     public func catalog(_ p: Provider) -> Catalog {
         do {
-            let list: [Model] = try limited(25) {
+            let result: ([Model], String?) = try limited(25) {
                 guard Self.binary(p) != nil else { throw ConnectionError.missing }
                 let auth: Data
                 do { auth = try capture(p, p.statusArgs) } catch { throw ConnectionError.login }
+                let authText = String(decoding: auth, as: UTF8.self)
+                let account = Self.accountLabel(p, statusOutput: authText, raw: auth)
                 switch p {
                 case .codex:
                     let child = try server()
@@ -461,7 +643,7 @@ public final class ProviderClient: @unchecked Sendable {
                         }
                         cursor = reply["nextCursor"] as? String
                     } while cursor != nil && cursor != ""
-                    return result
+                    return (result, account)
                 case .claude:
                     guard let d = try? JSONSerialization.jsonObject(with: auth) as? Obj, d["loggedIn"] as? Bool == true
                     else { throw ConnectionError.login }
@@ -475,18 +657,47 @@ public final class ProviderClient: @unchecked Sendable {
                         guard let envelope = line["response"] as? Obj, let payload = envelope["response"] as? Obj,
                             let models = payload["models"] as? [Obj]
                         else { continue }
-                        return models.compactMap { m in
+                        let items = models.compactMap { m -> Model? in
                             guard let name = m["value"] as? String, name != "default" else { return nil }
                             return Model(
                                 name, m["displayName"] as? String ?? name, m["supportedEffortLevels"] as? [String] ?? []
                             )
                         }
+                        return (items, account)
                     }
                     throw ConnectionError.failed
-                case .agy: return Model.google(String(decoding: try capture(p, ["models"]), as: UTF8.self))
+                case .agy: return (Model.google(String(decoding: try capture(p, ["models"]), as: UTF8.self)), account)
+                case .grok:
+                    guard Self.isGrokAuthenticated(authText) else { throw ConnectionError.login }
+                    if let child = try? start(.grok, ["agent", "--no-leader", "stdio"]) {
+                        defer { child.close() }
+                        if let initResult = try? child.rpc(
+                            1, "initialize",
+                            [
+                                "protocolVersion": 1, "clientCapabilities": Obj(),
+                                "clientInfo": ["name": "gyeot", "version": "0.5.0"],
+                            ]),
+                            case let models = Model.grok(initResult), !models.isEmpty
+                        {
+                            return (models, account)
+                        }
+                    }
+                    return (Model.grokCLI(authText), account)
+                case .cursor:
+                    guard Self.isCursorAuthenticated(authText) else { throw ConnectionError.login }
+                    let child = try start(.cursor, ["acp"])
+                    defer { child.close() }
+                    _ = try child.rpc(
+                        1, "initialize",
+                        [
+                            "protocolVersion": 1, "clientCapabilities": Obj(),
+                            "clientInfo": ["name": "gyeot", "version": "0.5.0"],
+                        ])
+                    let session = try child.rpc(2, "session/new", ["cwd": cwd.path, "mcpServers": [Obj]()])
+                    return (Model.cursor(session), account)
                 }
             }
-            return list.isEmpty ? Catalog([], .unsupported) : Catalog(list)
+            return result.0.isEmpty ? Catalog([], .unsupported, account: result.1) : Catalog(result.0, account: result.1)
         } catch let e as ConnectionError { return Catalog([], e) } catch { return Catalog([], .failed) }
     }
     public func run(
@@ -506,27 +717,43 @@ public final class ProviderClient: @unchecked Sendable {
                 switch p {
                 case .codex: return try codex(choice, text, update, photo: photo, tools: tools, ask: permission)
                 case .claude: return try claude(choice, text, tools, permission, update, photo: photo)
-                case .agy: return try antigravity(choice, text, tools, permission, update, photo: photo)
+                case .agy, .grok, .cursor:
+                    return try acp(p, choice, text, tools: tools, ask: permission, update: update, photo: photo)
                 }
             }
             if p == .codex { return try codex(choice, prompt, update, photo: photo) }
+            if p == .cursor {
+                return try acp(.cursor, choice, prompt, tools: nil, ask: { _ in .deny }, update: update, photo: photo)
+            }
             var args = Self.command(p, choice)
             if p == .claude { args = claudeOptions + ["--include-partial-messages"] + args }
             if photo != nil {
                 guard p == .claude else { throw ConnectionError.imageUnavailable }
                 args += ["--input-format", "stream-json"]
             }
+            var promptFile: URL?
+            if p == .grok {
+                try FileManager.default.createDirectory(
+                    at: cwd, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let file = cwd.appendingPathComponent("prompt-" + UUID().uuidString + ".txt")
+                try Data(prompt.utf8).write(to: file, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                promptFile = file
+                args += ["--prompt-file", file.path]
+            }
+            defer { if let promptFile { try? FileManager.default.removeItem(at: promptFile) } }
             let child = try start(p, args)
             defer { child.close() }
             if let photo {
                 try child.json(Self.claudeMessage(prompt, photo: photo))
             } else if p == .agy {
                 try child.json(["event": "user", "message": ["content": prompt]])
-            } else {
+            } else if p != .grok {
                 try child.write(Data((prompt + "\n").utf8))
             }
             child.eof()
             var answer = ""
+            var thought = ""
             var result: String?
             var seen = false
             while let frame = try child.one() {
@@ -555,14 +782,17 @@ public final class ProviderClient: @unchecked Sendable {
                     }
                     continue
                 }
-                if let id = frame["session_id"] as? String { update(.remote(id)) }
+                if let id = frame["session_id"] as? String, !id.isEmpty { update(.remote(id)) }
                 switch frame["type"] as? String {
                 case "stream_event":
-                    if let event = frame["event"] as? Obj, let part = event["delta"] as? Obj,
-                        let text = part["text"] as? String
-                    {
-                        answer += text
-                        update(.text(answer))
+                    if let event = frame["event"] as? Obj, let part = event["delta"] as? Obj {
+                        if let text = part["text"] as? String {
+                            answer += text
+                            update(.text(answer))
+                        } else if let thinking = part["thinking"] as? String {
+                            thought += thinking
+                            update(.summary(thought))
+                        }
                     }
                 case "assistant":
                     let msg = frame["message"] as? Obj
@@ -578,7 +808,9 @@ public final class ProviderClient: @unchecked Sendable {
                         update(.text(answer))
                     }
                 case "result":
-                    if frame["is_error"] as? Bool == true || frame["subtype"] as? String == "error" {
+                    if frame["is_error"] as? Bool == true || frame["subtype"] as? String == "error"
+                        || frame["subtype"] as? String == "error_during_execution"
+                    {
                         throw ConnectionError.classify(String(describing: frame))
                     }
                     result = frame["result"] as? String ?? frame["response"] as? String ?? answer
@@ -603,6 +835,11 @@ public final class ProviderClient: @unchecked Sendable {
             a += [
                 "--disable-slash-commands", "--mode", "plan", "--settings", restrictions, "--output-format",
                 "stream-json", "--input-format", "stream-json",
+            ]
+        } else if p == .grok {
+            a += [
+                "--output-format", "streaming-messages-json", "--include-partial-messages",
+                "--tools", "", "--disable-web-search", "--no-subagents", "--permission-mode", "dontAsk",
             ]
         }
         return a

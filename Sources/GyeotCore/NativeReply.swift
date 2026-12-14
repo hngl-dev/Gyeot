@@ -278,11 +278,18 @@ extension ProviderClient {
         throw ConnectionError.classify(child.log.message)
     }
 
-    func antigravity(
-        _ choice: Choice, _ prompt: String, _ tools: ToolRun, _ ask: ToolAsk, _ update: (ProviderEvent) -> Void,
-        photo: Data?
+    func acp(
+        _ provider: Provider, _ choice: Choice, _ prompt: String, tools: ToolRun?, ask: ToolAsk,
+        update: (ProviderEvent) -> Void, photo: Data?
     ) throws -> String {
-        let child = try start(.agy, tools.agyArgs, folder: tools.folder)
+        let launchArgs: [String]
+        switch provider {
+        case .agy: launchArgs = tools?.agyArgs ?? ["acp", "--stdio", "--disable-telemetry"]
+        case .grok: launchArgs = (tools ?? ToolRun()).grokArgs(choice)
+        case .cursor: launchArgs = ["acp"]
+        default: throw ConnectionError.policy
+        }
+        let child = try start(provider, launchArgs, folder: tools?.folder)
         defer { child.close() }
         let handshake = try child.rpc(
             1, "initialize",
@@ -295,19 +302,28 @@ extension ProviderClient {
             }
             content.append(["type": "image", "data": photo.base64EncodedString(), "mimeType": "image/jpeg"])
         }
+        let mcpServers = try tools?.descriptors(provider) ?? [Obj]()
         let initReply = try child.rpc(
-            2, "session/new", ["cwd": (tools.folder ?? cwd).path, "mcpServers": try tools.descriptors(.agy)])
+            2, "session/new", ["cwd": (tools?.folder ?? cwd).path, "mcpServers": mcpServers])
         guard let session = initReply["sessionId"] as? String else { throw ConnectionError.failed }
         defer {
             try? child.json(["jsonrpc": "2.0", "id": 6, "method": "session/close", "params": ["sessionId": session]])
         }
-        if let models = initReply["models"] as? Obj, let list = models["availableModels"] as? [Obj],
+        let models = initReply["models"] as? Obj
+        let currentModel = models?["currentModelId"] as? String
+        if let list = models?["availableModels"] as? [Obj], !list.isEmpty,
             !list.contains(where: { $0["modelId"] as? String == choice.model })
         {
             throw ConnectionError.unsupported
         }
-        _ = try child.rpc(3, "session/set_model", ["sessionId": session, "modelId": choice.model])
-        _ = try child.rpc(4, "session/set_mode", ["sessionId": session, "modeId": "default"])
+        if provider != .grok || currentModel != choice.model {
+            _ = try child.rpc(3, "session/set_model", ["sessionId": session, "modelId": choice.model])
+        }
+        if provider == .agy {
+            _ = try child.rpc(4, "session/set_mode", ["sessionId": session, "modeId": "default"])
+        } else if provider == .cursor {
+            _ = try child.rpc(4, "session/set_mode", ["sessionId": session, "modeId": tools == nil ? "ask" : "agent"])
+        }
         update(.remote(session))
         try child.json([
             "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
@@ -315,18 +331,29 @@ extension ProviderClient {
         ])
         update(.waiting)
         var text = ""
+        var thought = ""
         var calls = Set<String>()
         var subagentCalls = Set<String>()
         while let line = try child.one() {
             try check()
             if let method = line["method"] as? String, let p = line["params"] as? Obj {
                 if let id = line["id"] {
-                    try child.json(NativeReply.acp(id, method, p, access: tools.access, ask))
+                    if let tools {
+                        try child.json(NativeReply.acp(id, method, p, access: tools.access, ask))
+                    } else {
+                        try child.json(NativeReply.acp(id, method, p, access: .confirm) { _ in .deny })
+                    }
                     continue
                 }
                 guard method == "session/update", p["sessionId"] as? String == session, let item = p["update"] as? Obj
                 else { continue }
                 let tag = item["sessionUpdate"] as? String
+                if tag == "agent_thought_chunk", let chunk = item["content"] as? Obj,
+                    let value = chunk["text"] as? String
+                {
+                    thought += value
+                    update(.summary(thought))
+                }
                 if tag == "agent_message_chunk", let chunk = item["content"] as? Obj,
                     let value = chunk["text"] as? String
                 {

@@ -5,13 +5,15 @@ import SwiftUI
 extension Provider {
     private static let logos: [Provider: NSImage] = {
         let bundle: Bundle = Bundle.main.bundleURL.pathExtension == "app" ? .main : .module
-        let files: [Provider: String] = [.codex: "openai", .claude: "claude-color", .agy: "antigravity-color"]
+        let files: [Provider: String] = [
+            .codex: "openai", .claude: "claude-color", .agy: "antigravity-color", .grok: "grok", .cursor: "cursor",
+        ]
         return files.compactMapValues { name in
             guard let url = bundle.url(forResource: name, withExtension: "png", subdirectory: "ProviderLogos"),
                 let image = NSImage(contentsOf: url)
             else { return nil }
             image.size = NSSize(width: 16, height: 16)
-            image.isTemplate = name == "openai"
+            image.isTemplate = ["openai", "grok", "cursor"].contains(name)
             return image
         }
     }()

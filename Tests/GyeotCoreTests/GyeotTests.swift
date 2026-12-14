@@ -52,6 +52,124 @@ final class GyeotTests: XCTestCase {
         XCTAssertThrowsError(try rows[1].resolved(Choice(rows[1].id, "medium")))
         XCTAssertTrue(rows[2].levels.isEmpty)
     }
+    func testGrokAndCursorOAuthContractsAndModels() throws {
+        XCTAssertEqual(Provider.grok.executable, "grok")
+        XCTAssertEqual(Provider.grok.loginArgs, ["login", "--oauth"])
+        XCTAssertEqual(Provider.grok.statusArgs, ["models"])
+        XCTAssertTrue(Provider.grok.usesACP)
+
+        XCTAssertEqual(Provider.cursor.executable, "cursor-agent")
+        XCTAssertEqual(Provider.cursor.loginArgs, ["login"])
+        XCTAssertEqual(Provider.cursor.statusArgs, ["status"])
+        XCTAssertTrue(Provider.cursor.usesACP)
+
+        XCTAssertFalse(
+            ProviderClient.isGrokAuthenticated("You are not authenticated.\n\nAvailable models:\n  * grok-4.6 (default)"))
+        XCTAssertTrue(ProviderClient.isGrokAuthenticated("Default model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5"))
+
+        XCTAssertFalse(ProviderClient.isCursorAuthenticated("Not logged in\n"))
+        XCTAssertTrue(ProviderClient.isCursorAuthenticated("✓ Logged in as user@example.com\n"))
+
+        let grokInit: Obj = [
+            "_meta": [
+                "modelState": [
+                    "currentModelId": "grok-4.6",
+                    "availableModels": [
+                        [
+                            "modelId": "grok-4.6",
+                            "name": "Grok 4.6",
+                            "_meta": [
+                                "reasoningEffort": "high",
+                                "reasoningEfforts": [
+                                    ["id": "xhigh", "default": false],
+                                    ["id": "high", "default": true],
+                                    ["id": "medium", "default": false],
+                                    ["id": "low", "default": false],
+                                ],
+                            ],
+                        ],
+                        [
+                            "modelId": "grok-4.5",
+                            "name": "Grok 4.5",
+                            "_meta": [
+                                "reasoningEfforts": [
+                                    ["id": "high", "default": true],
+                                    ["id": "low", "default": false],
+                                ],
+                            ],
+                        ],
+                    ],
+                ]
+            ]
+        ]
+        let grokModels = Model.grok(grokInit)
+        XCTAssertEqual(grokModels.count, 2)
+        let g46 = try XCTUnwrap(grokModels.first)
+        XCTAssertEqual(g46.id, "grok-4.6")
+        XCTAssertEqual(g46.name, "Grok 4.6")
+        XCTAssertTrue(g46.recommended)
+        XCTAssertEqual(g46.levels, ["low", "medium", "high", "xhigh"])
+        XCTAssertEqual(g46.defaultEffort, "high")
+        let grokArgs = ProviderClient.command(.grok, try g46.resolved(Choice("grok-4.6", "high")))
+        XCTAssertEqual(Array(grokArgs.prefix(4)), ["--model", "grok-4.6", "--effort", "high"])
+        XCTAssertTrue(grokArgs.contains("streaming-messages-json"))
+        XCTAssertTrue(grokArgs.contains("--tools"))
+        XCTAssertTrue(grokArgs.contains("--disable-web-search"))
+        XCTAssertTrue(grokArgs.contains("--no-subagents"))
+
+        let cliFallback = Model.grokCLI("Default model: grok-4.6\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5")
+        XCTAssertEqual(cliFallback.map(\.id), ["grok-4.6", "grok-4.5"])
+        XCTAssertTrue(cliFallback[0].recommended)
+        XCTAssertFalse(cliFallback[1].recommended)
+
+        let cursorSession: Obj = [
+            "models": [
+                "availableModels": [
+                    ["modelId": "default[]", "name": "Auto"],
+                    ["modelId": "grok-4.7[context=256k,reasoning_effort=high,fast=true]", "name": "grok-4.7"],
+                    ["modelId": "claude-opus-5-5[context=300k,effort=medium,fast=false]", "name": "claude-opus-5-5"],
+                    ["modelId": "gpt-6.2-sol[context=272k,reasoning=high,fast=false]", "name": "gpt-6.2-sol"],
+                ]
+            ]
+        ]
+        let cursorModels = Model.cursor(cursorSession)
+        XCTAssertEqual(cursorModels.count, 4)
+        XCTAssertEqual(cursorModels[0].id, "default[]")
+        XCTAssertEqual(cursorModels[0].name, "Auto")
+        XCTAssertTrue(cursorModels[0].recommended)
+        XCTAssertEqual(cursorModels[1].name, "Grok 4.7")
+        XCTAssertEqual(cursorModels[2].name, "Claude Opus 5.5")
+        XCTAssertEqual(cursorModels[3].name, "GPT-6.2 Sol")
+
+        XCTAssertEqual(Provider.codex.logoutArgs, ["logout"])
+        XCTAssertEqual(Provider.claude.logoutArgs, ["auth", "logout"])
+        XCTAssertEqual(Provider.agy.logoutArgs, ["logout"])
+        XCTAssertEqual(Provider.grok.logoutArgs, ["logout"])
+        XCTAssertEqual(Provider.cursor.logoutArgs, ["logout"])
+
+        XCTAssertEqual(ProviderClient.accountLabel(.codex, statusOutput: "Logged in using ChatGPT\n"), "ChatGPT")
+        XCTAssertEqual(
+            ProviderClient.accountLabel(
+                .claude, statusOutput: "", raw: Data(#"{"loggedIn":true,"email":"dev@example.com"}"#.utf8)),
+            "dev@example.com")
+        XCTAssertEqual(
+            ProviderClient.accountLabel(.agy, statusOutput: "Signed in as dev@example.com (Google OAuth)."),
+            "dev@example.com")
+        XCTAssertEqual(
+            ProviderClient.accountLabel(.grok, statusOutput: "You are logged in with grok.com.\n\nDefault model: grok-4.7"),
+            "grok.com")
+        XCTAssertEqual(
+            ProviderClient.accountLabel(.cursor, statusOutput: "✓ Logged in as dev@example.com\n"),
+            "dev@example.com")
+
+        XCTAssertEqual(
+            ProviderClient.extractAuthURL("Open this URL:\n  https://auth.x.ai/oauth2/authorize?state=123\n")?.host,
+            "auth.x.ai")
+        XCTAssertEqual(
+            ProviderClient.extractAuthURL("Link: https://cursor.com/loginDeepControl?uuid=abc.")?.absoluteString,
+            "https://cursor.com/loginDeepControl?uuid=abc")
+        XCTAssertNil(ProviderClient.extractAuthURL("http://insecure.local/callback"))
+    }
     func testRejectsWrongProviderModelAndUnsupportedEffort() throws {
         let model = Model("haiku", "Haiku", ["low", "high"])
         XCTAssertThrowsError(try model.resolved(Choice("other", "low")))

@@ -46,18 +46,23 @@ public enum Provider: String, Sendable, CaseIterable, Identifiable, Codable {
     case codex = "Codex"
     case claude = "Claude Code"
     case agy = "Antigravity"
+    case grok = "Grok"
+    case cursor = "Cursor"
     public var id: String { rawValue }
     public var executable: String {
         switch self {
         case .codex: "codex"
         case .claude: "claude"
         case .agy: "agy"
+        case .grok: "grok"
+        case .cursor: "cursor-agent"
         }
     }
     public var loginArgs: [String] {
         switch self {
-        case .codex, .agy: ["login"]
+        case .codex, .agy, .cursor: ["login"]
         case .claude: ["auth", "login"]
+        case .grok: ["login", "--oauth"]
         }
     }
     public var statusArgs: [String] {
@@ -65,13 +70,35 @@ public enum Provider: String, Sendable, CaseIterable, Identifiable, Codable {
         case .codex: ["login", "status"]
         case .claude: ["auth", "status"]
         case .agy: ["login", "--status"]
+        case .grok: ["models"]
+        case .cursor: ["status"]
         }
+    }
+    public var logoutArgs: [String] {
+        switch self {
+        case .codex, .agy, .grok, .cursor: ["logout"]
+        case .claude: ["auth", "logout"]
+        }
+    }
+    public var installCommand: String? {
+        switch self {
+        case .codex: "npm install -g @openai/codex"
+        case .claude: "curl -fsSL https://claude.ai/install.sh | bash"
+        case .agy: nil
+        case .grok: "curl -fsSL https://x.ai/cli/install.sh | bash"
+        case .cursor: "curl https://cursor.com/install -fsS | bash"
+        }
+    }
+    public var usesACP: Bool {
+        self == .agy || self == .grok || self == .cursor
     }
     public var website: URL {
         switch self {
         case .codex: URL(string: "https://developers.openai.com/codex/cli/")!
         case .claude: URL(string: "https://code.claude.com/docs/en/quickstart")!
         case .agy: URL(string: "https://antigravity.google/docs/install/?tab=cli")!
+        case .grok: URL(string: "https://x.ai/cli")!
+        case .cursor: URL(string: "https://cursor.com/cli")!
         }
     }
 }

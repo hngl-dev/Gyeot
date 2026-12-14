@@ -157,28 +157,74 @@ struct PreferencesView: View {
 struct ProviderRow: View {
     @ObservedObject var state: Workspace
     let p: Provider
+    @State private var confirmLogout = false
     var body: some View {
         let cat = state.catalogs[p]
         let off = state.disabled.contains(p)
         let c = state.choice(for: p)
         let busy = state.loading.contains(p)
+        let signingIn = state.authenticating.contains(p)
+        let authURL = state.authURLs[p]
         let m = cat?.models.first { $0.id == c.model }
+        let installed = ProviderClient.binary(p) != nil
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 ProviderLogo(provider: p)
                 Text(p.rawValue).font(.headline)
-                if busy {
+                if signingIn {
+                    ProgressView().controlSize(.small)
+                    Text("로그인 중…").font(.caption).foregroundStyle(.secondary)
+                } else if busy {
                     ProgressView().controlSize(.small)
                 } else if off {
                     Text("연결 해제됨").foregroundStyle(.secondary)
                 } else if let cat, cat.error == nil {
-                    Label("연결됨", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
+                    Label(
+                        cat.account.map { "연결됨 · \($0)" } ?? "연결됨",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .font(.caption).foregroundStyle(.green).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
-                if !off && !busy {
+                if signingIn {
+                    if let authURL {
+                        Button("브라우저 열기") { NSWorkspace.shared.open(authURL) }
+                            .controlSize(.small).controlHover(.capsule)
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(authURL.absoluteString, forType: .string)
+                            state.loginInfo = "\(p.rawValue) 로그인 링크를 복사했습니다."
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }.controlSize(.small).controlHover(.capsule).help("로그인 링크 복사")
+                    }
+                    Button("취소") { state.cancelLogin(p) }.controlSize(.small).controlHover(.capsule)
+                } else if !off && !busy {
                     if cat?.error != nil {
-                        Button(ProviderClient.binary(p) == nil ? "설치 안내" : "공식 로그인") { state.login(p) }.controlHover(
-                            .capsule)
+                        Button(installed ? "OAuth 로그인" : "설치 안내") { state.login(p) }.controlHover(.capsule)
+                        if !installed, let cmd = p.installCommand {
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(cmd, forType: .string)
+                                state.loginInfo = "\(p.rawValue) 설치 명령을 복사했습니다. 터미널에 붙여 넣어 설치해 주세요."
+                            } label: {
+                                Image(systemName: "terminal")
+                            }.controlHover(.capsule).help("설치 명령 복사")
+                        }
+                    } else if cat != nil {
+                        GlassMenuButton(
+                            title: "\(p.rawValue) 계정",
+                            entries: {
+                                [
+                                    MenuEntry("다른 계정으로 로그인", "person.badge.key") { state.login(p) },
+                                    MenuEntry("로그아웃", "rectangle.portrait.and.arrow.right", destructive: true) {
+                                        confirmLogout = true
+                                    },
+                                ]
+                            }
+                        ) {
+                            Image(systemName: "person.crop.circle").frame(width: 24, height: 24)
+                        }.help("계정 관리")
                     }
                     Button {
                         state.refresh(p)
@@ -187,8 +233,11 @@ struct ProviderRow: View {
                     }.controlHover(.capsule).help("연결 확인")
                 }
                 Button(off ? "다시 연결" : "연결 해제") { state.toggleConnection(p) }.controlSize(.small).controlHover(.capsule)
+                    .disabled(signingIn)
             }
-            if !off, let cat {
+            if signingIn {
+                Text("브라우저에서 \(p.rawValue) 계정 인증을 완료하면 자동으로 연결됩니다.").font(.callout).foregroundStyle(.secondary)
+            } else if !off, let cat {
                 if let error = cat.error {
                     Text(error.localizedDescription).font(.callout)
                 } else {
@@ -204,5 +253,11 @@ struct ProviderRow: View {
                 }
             }
         }.padding(14).background(.quaternary.opacity(0.48), in: .rect(cornerRadius: 16))
+            .alert("\(p.rawValue)에서 로그아웃할까요?", isPresented: $confirmLogout) {
+                Button("로그아웃", role: .destructive) { state.logout(p) }
+                Button("취소", role: .cancel) {}
+            } message: {
+                Text("공식 \(p.rawValue) CLI의 저장된 로그인 세션도 함께 해제됩니다.")
+            }
     }
 }

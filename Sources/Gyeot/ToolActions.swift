@@ -128,17 +128,19 @@ extension Workspace {
         case .codex: identifiers = ["com.openai.codex"]
         case .claude: identifiers = ["com.anthropic.claudefordesktop"]
         case .agy: identifiers = [ide ? "com.google.antigravity-ide" : "com.google.antigravity"]
+        case .grok: identifiers = []
+        case .cursor: identifiers = ["com.todesktop.230313mzl4w4u92"]
         }
         guard let url = identifiers.compactMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }).first
         else {
-            toolIssues[p] = "이 Mac에서 원래 앱을 찾지 못했습니다."
+            toolIssues[p] = p == .grok ? "Grok은 CLI로 실행할 수 있습니다." : "이 Mac에서 원래 앱을 찾지 못했습니다."
             return
         }
         let config = NSWorkspace.OpenConfiguration()
         let done: @Sendable (NSRunningApplication?, Error?) -> Void = { _, error in
             if error != nil { DispatchQueue.main.async { self.toolIssues[p] = "원래 앱을 열 수 없습니다." } }
         }
-        if ide, let folder = workingFolder(current) {
+        if (ide || p == .cursor), let folder = workingFolder(current) {
             NSWorkspace.shared.open([folder], withApplicationAt: url, configuration: config, completionHandler: done)
         } else {
             NSWorkspace.shared.openApplication(at: url, configuration: config, completionHandler: done)
@@ -162,8 +164,10 @@ extension Workspace {
             let c = choice(for: p)
             if let model = catalogs[p]?.models.first(where: { $0.id == c.model }), let resolved = try? model.resolved(c)
             {
-                args += ["--model", resolved.model]
-                if p == .claude && !resolved.effort.isEmpty { args += ["--effort", resolved.effort] }
+                if !(p == .cursor && resolved.model == "default[]") {
+                    args += ["--model", resolved.model]
+                }
+                if (p == .claude || p == .grok) && !resolved.effort.isEmpty { args += ["--effort", resolved.effort] }
                 if p == .codex {
                     if !resolved.effort.isEmpty { args += ["-c", "model_reasoning_effort=" + resolved.effort] }
                     if let tier = resolved.serviceTier { args += ["-c", "service_tier=" + tier] }

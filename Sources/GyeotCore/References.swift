@@ -60,13 +60,16 @@ public struct SkillTarget: Sendable, Equatable, Identifiable {
         let home = FileManager.default.homeDirectoryForCurrentUser
         var roots: [(URL, String)] = []
         if let folder {
-            for p in [".agents/skills", ".codex/skills", ".claude/skills", ".agent/skills", ".gemini/skills"] {
+            for p in [
+                ".agents/skills", ".codex/skills", ".claude/skills", ".agent/skills", ".gemini/skills",
+                ".grok/skills", ".cursor/skills",
+            ] {
                 roots.append((folder.appendingPathComponent(p), "프로젝트"))
             }
         }
         for p in [
             ".agents/skills", ".codex/skills", ".codex/skills/.system", ".claude/skills", ".gemini/skills",
-            ".gemini/antigravity-cli/skills",
+            ".gemini/antigravity-cli/skills", ".grok/skills", ".cursor/skills", ".cursor/skills-cursor",
         ] {
             roots.append((home.appendingPathComponent(p), "로컬 파일"))
         }

@@ -40,6 +40,8 @@ struct ClaudeStreamParser {
         var hasActiveTool = false
         var hasCustomTitle = false
         var hasPrompt = false
+        var model = ""
+        var effort = ""
     }
 
     private(set) var answer = ""
@@ -103,11 +105,13 @@ struct ClaudeStreamParser {
 
     private mutating func ensureAgent(
         _ id: String, parentID: String? = nil, title: String? = nil, prompt: String? = nil, model: String? = nil,
-        background: Bool = false, remoteID: String? = nil, reactivate: Bool = false, emit: (ProviderEvent) -> Void
+        effort: String? = nil, background: Bool = false, remoteID: String? = nil, reactivate: Bool = false,
+        emit: (ProviderEvent) -> Void
     ) {
         let cleanTitle = SubagentTitle.clean(title)
         let cleanPrompt = (prompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanModel = (model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEffort = (effort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if var existing = agents[id] {
             let resumed = reactivate && existing.finished
             if resumed { existing.finished = false }
@@ -125,19 +129,29 @@ struct ClaudeStreamParser {
                 existing.hasPrompt = true
                 nextPrompt = cleanPrompt
             }
+            var nextModel: String?
+            if !cleanModel.isEmpty && existing.model != cleanModel {
+                existing.model = cleanModel
+                nextModel = cleanModel
+            }
+            var nextEffort: String?
+            if !cleanEffort.isEmpty && existing.effort != cleanEffort {
+                existing.effort = cleanEffort
+                nextEffort = cleanEffort
+            }
             agents[id] = existing
             if resumed {
                 emit(
                     .subagentStarted(
                         SubagentInfo(
                             id: id, parentID: parentID, title: cleanTitle ?? "하위 에이전트", prompt: cleanPrompt,
-                            model: cleanModel)))
+                            model: cleanModel, effort: cleanEffort)))
             }
-            if nextTitle != nil || nextPrompt != nil || !cleanModel.isEmpty || remoteID != nil {
+            if nextTitle != nil || nextPrompt != nil || nextModel != nil || nextEffort != nil || remoteID != nil {
                 emit(
                     .subagentUpdate(
-                        id: id, title: nextTitle, prompt: nextPrompt,
-                        model: cleanModel.isEmpty ? nil : cleanModel, remoteID: remoteID))
+                        id: id, title: nextTitle, prompt: nextPrompt, model: nextModel, effort: nextEffort,
+                        remoteID: remoteID))
             }
             return
         }
@@ -146,12 +160,14 @@ struct ClaudeStreamParser {
         if background { hadBackgroundAgent = true }
         record.hasCustomTitle = cleanTitle != nil
         record.hasPrompt = !cleanPrompt.isEmpty
+        record.model = cleanModel
+        record.effort = cleanEffort
         agents[id] = record
         emit(
             .subagentStarted(
                 SubagentInfo(
                     id: id, parentID: parentID, title: cleanTitle ?? "하위 에이전트", prompt: cleanPrompt,
-                    model: cleanModel)))
+                    model: cleanModel, effort: cleanEffort)))
         if let remoteID, !remoteID.isEmpty {
             emit(.subagentUpdate(id: id, remoteID: remoteID))
         }
@@ -350,7 +366,7 @@ struct ClaudeStreamParser {
             .joined(separator: "\n")
 
         if let agentID = targetAgent {
-            ensureAgent(agentID, emit: emit)
+            ensureAgent(agentID, model: obj["model"] as? String, emit: emit)
             if !text.isEmpty {
                 agents[agentID]?.answer = text
                 emit(.subagentEvent(id: agentID, .text(text)))
@@ -360,10 +376,11 @@ struct ClaudeStreamParser {
                 {
                     let input = part["input"] as? Obj ?? [:]
                     let bg = input["run_in_background"] as? Bool == true
+                    let effort = input["effort"] as? String ?? input["reasoning_effort"] as? String
                     ensureAgent(
                         childID, parentID: agentID, title: SubagentTitle.claude(input: input),
-                        prompt: input["prompt"] as? String, model: input["model"] as? String, background: bg,
-                        emit: emit)
+                        prompt: input["prompt"] as? String, model: input["model"] as? String, effort: effort,
+                        background: bg, emit: emit)
                 }
                 if let name = NativeReply.claudeActivity(part) {
                     let command = part["name"] as? String == "Bash" ? (part["input"] as? Obj)?["command"] : nil
@@ -388,9 +405,11 @@ struct ClaudeStreamParser {
             if Self.isSubagentTool(part["name"] as? String), let childID = part["id"] as? String, !childID.isEmpty {
                 let input = part["input"] as? Obj ?? [:]
                 let bg = input["run_in_background"] as? Bool == true
+                let effort = input["effort"] as? String ?? input["reasoning_effort"] as? String
                 ensureAgent(
                     childID, parentID: nil, title: SubagentTitle.claude(input: input),
-                    prompt: input["prompt"] as? String, model: input["model"] as? String, background: bg, emit: emit)
+                    prompt: input["prompt"] as? String, model: input["model"] as? String, effort: effort,
+                    background: bg, emit: emit)
             }
             if let name = NativeReply.claudeActivity(part) {
                 let command = part["name"] as? String == "Bash" ? (part["input"] as? Obj)?["command"] : nil
@@ -428,13 +447,14 @@ struct CodexStreamParser {
 
     private mutating func ensureSubagent(
         _ id: String, parentID: String? = nil, title: String? = nil, prompt: String? = nil, model: String? = nil,
-        emit: (ProviderEvent) -> Void
+        effort: String? = nil, emit: (ProviderEvent) -> Void
     ) {
         guard id != mainThreadID, !id.isEmpty else { return }
         let resolvedParent = (parentID == mainThreadID || parentID?.isEmpty == true) ? nil : parentID
         let cleanTitle = SubagentTitle.clean(title)
         let cleanPrompt = (prompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanModel = (model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEffort = (effort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if var existing = subagents[id] {
             var nextTitle: String?
             if !existing.hasCustomTitle, let cleanTitle {
@@ -447,11 +467,12 @@ struct CodexStreamParser {
                 nextPrompt = cleanPrompt
             }
             subagents[id] = existing
-            if nextTitle != nil || nextPrompt != nil || !cleanModel.isEmpty {
+            if nextTitle != nil || nextPrompt != nil || !cleanModel.isEmpty || !cleanEffort.isEmpty {
                 emit(
                     .subagentUpdate(
                         id: id, title: nextTitle, prompt: nextPrompt,
-                        model: cleanModel.isEmpty ? nil : cleanModel, remoteID: id))
+                        model: cleanModel.isEmpty ? nil : cleanModel, effort: cleanEffort.isEmpty ? nil : cleanEffort,
+                        remoteID: id))
             }
             return
         }
@@ -463,7 +484,7 @@ struct CodexStreamParser {
             .subagentStarted(
                 SubagentInfo(
                     id: id, parentID: resolvedParent, title: cleanTitle ?? "하위 에이전트", prompt: cleanPrompt,
-                    model: cleanModel)))
+                    model: cleanModel, effort: cleanEffort)))
         emit(.subagentUpdate(id: id, remoteID: id))
     }
 
@@ -471,6 +492,7 @@ struct CodexStreamParser {
         let sender = item["senderThreadId"] as? String
         let prompt = item["prompt"] as? String
         let model = item["model"] as? String
+        let effort = item["reasoningEffort"] as? String
         let receivers = item["receiverThreadIds"] as? [String] ?? []
         let states = item["agentsStates"] as? [String: Obj] ?? [:]
         var orderedIDs = receivers
@@ -479,7 +501,9 @@ struct CodexStreamParser {
         }
         let fallbackTitle = SubagentTitle.clean(prompt, limit: 60)
         for receiverID in orderedIDs where receiverID != mainThreadID {
-            ensureSubagent(receiverID, parentID: sender, title: fallbackTitle, prompt: prompt, model: model, emit: emit)
+            ensureSubagent(
+                receiverID, parentID: sender, title: fallbackTitle, prompt: prompt, model: model, effort: effort,
+                emit: emit)
             guard let info = states[receiverID], let status = info["status"] as? String else { continue }
             let message = (info["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let summary = message?.isEmpty == true ? nil : message
@@ -525,7 +549,7 @@ struct CodexStreamParser {
                 ?? SubagentTitle.clean(spawn?["agent_role"] as? String)
             ensureSubagent(
                 threadID, parentID: parentID, title: title, prompt: thread["preview"] as? String,
-                model: thread["model"] as? String, emit: emit)
+                model: thread["model"] as? String, effort: thread["reasoningEffort"] as? String, emit: emit)
             return .none
 
         case "thread/status/changed":

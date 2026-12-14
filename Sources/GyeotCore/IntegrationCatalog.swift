@@ -40,6 +40,50 @@ public struct IntegrationCatalog: Sendable {
                 .mcp, cells.prefix(index - 1).joined(separator: " "), status: enabled ? "등록됨" : "꺼짐", enabled: enabled)
         }
     }
+    static func grokMCP(_ output: String) -> [Integration] {
+        output.split(whereSeparator: \.isNewline).compactMap { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.lowercased().hasPrefix("no mcp"), let colon = line.firstIndex(of: ":") else {
+                return nil
+            }
+            let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let detail = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !name.contains(" ") else { return nil }
+            let disabled = detail.localizedCaseInsensitiveContains("(disabled)") || detail.lowercased() == "disabled"
+            return Integration(.mcp, name, status: disabled ? "꺼짐" : "등록됨", enabled: !disabled)
+        }
+    }
+    static func cursorMCP(_ output: String) -> [Integration] {
+        output.split(whereSeparator: \.isNewline).compactMap { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.lowercased().hasPrefix("no mcp"), let colon = line.firstIndex(of: ":") else {
+                return nil
+            }
+            let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let state = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces).lowercased()
+            guard !name.isEmpty else { return nil }
+            let title: String
+            let enabled: Bool
+            switch state {
+            case "ready", "connected":
+                title = "연결됨"
+                enabled = true
+            case "requires_authentication", "needs-auth", "needs_auth":
+                title = "로그인 필요"
+                enabled = false
+            case "disabled":
+                title = "꺼짐"
+                enabled = false
+            case "error", "failed":
+                title = "연결 실패"
+                enabled = false
+            default:
+                title = "등록됨"
+                enabled = true
+            }
+            return Integration(.mcp, name, status: title, enabled: enabled)
+        }
+    }
 }
 
 extension ProviderClient {
@@ -173,6 +217,38 @@ extension ProviderClient {
                         }
                     }
                 }
+            case .grok:
+                guard Self.binary(.grok) != nil else { throw ConnectionError.missing }
+                catalog.section("MCP") {
+                    IntegrationCatalog.grokMCP(String(decoding: try capture(.grok, ["mcp", "list"]), as: UTF8.self))
+                }
+                var paths = [Self.home + "/.grok/skills", Self.home + "/.agents/skills"]
+                if let folder { paths += [folder.path + "/.grok/skills", folder.path + "/.agents/skills"] }
+                for path in paths {
+                    for name in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
+                    where !name.hasPrefix(".") {
+                        if FileManager.default.fileExists(atPath: path + "/" + name + "/SKILL.md") {
+                            catalog.add(Integration(.skill, name, status: "로컬 파일"))
+                        }
+                    }
+                }
+            case .cursor:
+                guard Self.binary(.cursor) != nil else { throw ConnectionError.missing }
+                catalog.section("MCP") {
+                    IntegrationCatalog.cursorMCP(String(decoding: try capture(.cursor, ["mcp", "list"]), as: UTF8.self))
+                }
+                var paths = [
+                    Self.home + "/.cursor/skills", Self.home + "/.cursor/skills-cursor", Self.home + "/.agents/skills",
+                ]
+                if let folder { paths += [folder.path + "/.cursor/skills", folder.path + "/.agents/skills"] }
+                for path in paths {
+                    for name in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
+                    where !name.hasPrefix(".") {
+                        if FileManager.default.fileExists(atPath: path + "/" + name + "/SKILL.md") {
+                            catalog.add(Integration(.skill, name, status: "로컬 파일"))
+                        }
+                    }
+                }
             }
             catalog.items.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             return catalog
@@ -211,7 +287,9 @@ extension Child {
 extension ProviderClient {
     public func setOriginal(_ item: Integration, _ p: Provider) throws {
         guard !item.key.isEmpty, !item.key.hasPrefix("-"),
-            (p == .agy && (item.kind == .mcp || item.kind == .plugin)) || (p == .claude && item.kind == .plugin)
+            ((p == .agy || p == .grok) && (item.kind == .mcp || item.kind == .plugin))
+                || (p == .claude && item.kind == .plugin)
+                || (p == .cursor && item.kind == .mcp)
         else { throw ConnectionError.policy }
         var args = [item.kind == .plugin ? "plugin" : "mcp", item.enabled ? "disable" : "enable", item.key]
         if p == .claude { args += ["--scope", "user"] }

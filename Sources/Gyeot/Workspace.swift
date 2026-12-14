@@ -18,6 +18,17 @@ enum Shortcut: String, CaseIterable {
     case alternate = "⌥ ⇧ G"
     case none = "사용 안 함"
 }
+private final class AuthBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var text = ""
+    func append(_ data: Data) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        text += String(decoding: data, as: UTF8.self)
+        if text.count > 16384 { text = String(text.suffix(16384)) }
+        return ProviderClient.extractAuthURL(text)
+    }
+}
 @MainActor final class Workspace: ObservableObject {
     @Published private(set) var sessions: [Conversation]
     @Published private(set) var selected: UUID
@@ -28,6 +39,8 @@ enum Shortcut: String, CaseIterable {
     @Published var catalogs = [Provider: Catalog]()
     @Published private var choices = [Provider: Choice]()
     @Published var loading = Set<Provider>()
+    @Published var authenticating = Set<Provider>()
+    @Published var authURLs = [Provider: URL]()
     @Published var disabled = Set<Provider>()
     @Published var status: String?
     @Published var loginInfo: String?
@@ -106,6 +119,8 @@ enum Shortcut: String, CaseIterable {
     private var agentSessions = [AgentRef: UUID]()
     private var pending = [UUID: DispatchWorkItem]()
     private var authProcesses = [Provider: Process]()
+    private var authInputs = [Provider: Pipe]()
+    private var authOutputs = [Provider: Pipe]()
     private var scan = [Provider: UUID]()
     var onSession: (() -> Void)?, onPreferences: (() -> Void)?, onHide: (() -> Void)?, onPanel: (() -> Void)?,
         onLauncher: (() -> Void)?, onShortcut: (() -> Void)?, onCount: ((Int) -> Void)?
@@ -196,8 +211,13 @@ enum Shortcut: String, CaseIterable {
                 case .codex: preferred = "gpt-6-luna"
                 case .claude: preferred = "haiku"
                 case .agy: preferred = "gemini-4-hydrogen"
+                case .grok: preferred = "grok-4.7"
+                case .cursor: preferred = "default[]"
                 }
-                if let model = cat.models.first(where: { $0.id == preferred }) {
+                if let model = cat.models.first(where: { $0.id == preferred })
+                    ?? ((p == .grok || p == .cursor)
+                        ? (cat.models.first(where: \.recommended) ?? cat.models.first) : nil)
+                {
                     choices[p] = model.initialChoice
                 }
             }
@@ -228,32 +248,109 @@ enum Shortcut: String, CaseIterable {
             NSWorkspace.shared.open(p.website)
             return
         }
-        guard authProcesses[p] == nil else { return }
+        guard authProcesses[p] == nil else {
+            if let url = authURLs[p] { NSWorkspace.shared.open(url) }
+            return
+        }
         let child = Process()
         child.executableURL = binary
         child.arguments = p.loginArgs
         child.currentDirectoryURL = FileManager.default.temporaryDirectory
         var env = ProcessInfo.processInfo.environment
-        env["PATH"] = binary.deletingLastPathComponent().path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        env["PATH"] = [
+            binary.deletingLastPathComponent().path, home + "/.local/bin", home + "/.grok/bin",
+            "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
+        ].joined(separator: ":")
         child.environment = env
-        child.standardInput = FileHandle.nullDevice
-        child.standardOutput = FileHandle.nullDevice
-        child.standardError = FileHandle.nullDevice
+        let inputPipe = Pipe()
+        let outputPipe = Pipe()
+        child.standardInput = inputPipe
+        child.standardOutput = outputPipe
+        child.standardError = outputPipe
+        let capture = AuthBuffer()
+        outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            if let url = capture.append(chunk) {
+                DispatchQueue.main.async {
+                    if self?.authenticating.contains(p) == true, self?.authURLs[p] != url {
+                        self?.authURLs[p] = url
+                    }
+                }
+            }
+        }
         child.terminationHandler = { [weak self] process in
+            outputPipe.fileHandleForReading.readabilityHandler = nil
             DispatchQueue.main.async {
-                self?.authProcesses[p] = nil
-                self?.loginInfo =
-                    process.terminationStatus == 0
-                    ? "로그인 상태를 확인합니다."
-                    : "공식 도구에서 로그인을 마치지 못했습니다. 터미널에서 \(p.executable) \(p.loginArgs.joined(separator:" ")) 후 새로고침해 주세요."
-                self?.refresh(p)
+                guard let self else { return }
+                let wasActive = self.authProcesses[p] === process
+                if wasActive {
+                    self.authProcesses[p] = nil
+                    self.authenticating.remove(p)
+                    self.authURLs[p] = nil
+                    try? self.authInputs.removeValue(forKey: p)?.fileHandleForWriting.close()
+                    try? self.authOutputs.removeValue(forKey: p)?.fileHandleForReading.close()
+                    self.loginInfo =
+                        process.terminationStatus == 0
+                        ? "\(p.rawValue) 로그인 상태를 확인합니다."
+                        : "공식 도구에서 로그인을 마치지 못했습니다. 터미널에서 \(p.executable) \(p.loginArgs.joined(separator:" ")) 후 새로고침해 주세요."
+                    self.refresh(p)
+                }
             }
         }
         do {
             try child.run()
             authProcesses[p] = child
+            authInputs[p] = inputPipe
+            authOutputs[p] = outputPipe
+            authenticating.insert(p)
+            authURLs[p] = nil
             loginInfo = "\(p.rawValue)에서 연 브라우저에서 로그인을 마쳐 주세요."
-        } catch { loginInfo = "로그인을 시작하지 못했습니다. 공식 도구의 설치를 확인해 주세요." }
+        } catch {
+            outputPipe.fileHandleForReading.readabilityHandler = nil
+            try? inputPipe.fileHandleForWriting.close()
+            try? outputPipe.fileHandleForReading.close()
+            loginInfo = "로그인을 시작하지 못했습니다. 공식 도구의 설치를 확인해 주세요."
+        }
+    }
+    func cancelLogin(_ p: Provider) {
+        let process = authProcesses.removeValue(forKey: p)
+        authenticating.remove(p)
+        authURLs[p] = nil
+        if let output = authOutputs.removeValue(forKey: p) {
+            output.fileHandleForReading.readabilityHandler = nil
+            try? output.fileHandleForReading.close()
+        }
+        try? authInputs.removeValue(forKey: p)?.fileHandleForWriting.close()
+        if let process, process.isRunning { process.terminate() }
+        loginInfo = "\(p.rawValue) 로그인을 취소했습니다."
+    }
+    func logout(_ p: Provider) {
+        guard !sessions.contains(where: { $0.provider == p && $0.active }) else {
+            loginInfo = "진행 중인 응답을 마친 뒤 로그아웃해 주세요."
+            return
+        }
+        if authenticating.contains(p) { cancelLogin(p) }
+        loading.insert(p)
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                Result { try ProviderClient().logout(p) }
+            }.value
+            loading.remove(p)
+            switch result {
+            case .success:
+                choices[p] = nil
+                prefs.removeObject(forKey: "choice." + p.executable)
+                loginInfo = "\(p.rawValue)에서 로그아웃했습니다."
+                refresh(p)
+            case .failure(let error):
+                loginInfo = "\(p.rawValue) 로그아웃에 실패했습니다. \(error.localizedDescription)"
+            }
+        }
     }
     func configure(_ p: Provider, _ selection: Choice) {
         guard let m = catalogs[p]?.models.first(where: { $0.id == selection.model }),
@@ -654,9 +751,10 @@ enum Shortcut: String, CaseIterable {
         case .subagentStarted(let info):
             startSubagent(info, rootID: id, turnID: turnID)
             return
-        case .subagentUpdate(let key, let title, let prompt, let model, let remoteID):
+        case .subagentUpdate(let key, let title, let prompt, let model, let effort, let remoteID):
             updateSubagent(
-                key: key, rootID: id, turnID: turnID, title: title, prompt: prompt, model: model, remoteID: remoteID)
+                key: key, rootID: id, turnID: turnID, title: title, prompt: prompt, model: model, effort: effort,
+                remoteID: remoteID)
             return
         case .subagentEvent(let key, let inner):
             ingestSubagent(inner, key: key, rootID: id, turnID: turnID)
@@ -673,6 +771,32 @@ enum Shortcut: String, CaseIterable {
         modify(id) { $0.turns[$0.turns.count - 1] = value }
         schedule(id)
     }
+    func displayModel(_ raw: String, provider: Provider) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lower = trimmed.lowercased()
+        if let models = catalogs[provider]?.models {
+            if let exact = models.first(where: {
+                $0.id.lowercased() == lower || $0.name.lowercased() == lower
+            }) {
+                return exact.pickerName
+            }
+            if provider == .claude,
+                let matched = models.first(where: { lower.hasPrefix("claude-" + $0.id.lowercased()) })
+            {
+                return matched.pickerName
+            }
+        }
+        if provider == .claude && lower.hasPrefix("claude-") {
+            let parts = trimmed.dropFirst("claude-".count).split(separator: "-")
+            if let family = parts.first {
+                let version = parts.dropFirst().joined(separator: ".")
+                return version.isEmpty ? family.capitalized : "\(family.capitalized) \(version)"
+            }
+        }
+        return trimmed.replacingOccurrences(of: #"^(gpt|GPT)-([0-9.]+)-"#, with: "GPT-$2 ", options: .regularExpression)
+    }
+
     private func startSubagent(_ info: SubagentInfo, rootID: UUID, turnID: UUID) {
         let ref = AgentRef(parentID: rootID, turnID: turnID, key: info.id)
         if let existingID = agentSessions[ref], let i = sessions.firstIndex(where: { $0.id == existingID }) {
@@ -690,7 +814,8 @@ enum Shortcut: String, CaseIterable {
                 if !info.prompt.isEmpty && (last.question.isEmpty || last.question == "하위 에이전트") {
                     last.question = info.prompt
                 }
-                if !info.model.isEmpty && last.model.isEmpty { last.model = info.model }
+                if !info.model.isEmpty { last.model = displayModel(info.model, provider: s.provider) }
+                if !info.effort.isEmpty { last.effort = info.effort }
                 s.turns[s.turns.count - 1] = last
             }
             s.changed = Date()
@@ -707,9 +832,12 @@ enum Shortcut: String, CaseIterable {
         child.agentKey = info.id
         child.customTitle = info.title
         child.project = root.project
-        var turn = Exchange(
-            .chat, info.prompt.isEmpty ? info.title : info.prompt,
-            model: info.model.isEmpty ? (root.turns.last?.model ?? "") : info.model)
+        let resolvedModel =
+            info.model.isEmpty
+            ? (root.turns.last?.model ?? "")
+            : displayModel(info.model, provider: root.provider)
+        var turn = Exchange(.chat, info.prompt.isEmpty ? info.title : info.prompt, model: resolvedModel)
+        turn.effort = info.effort.isEmpty ? root.turns.last?.effort : info.effort
         turn.stage = .waiting
         turn.started = Date()
         turn.access = root.turns.last?.access
@@ -720,7 +848,8 @@ enum Shortcut: String, CaseIterable {
         save(child.id)
     }
     private func updateSubagent(
-        key: String, rootID: UUID, turnID: UUID, title: String?, prompt: String?, model: String?, remoteID: String?
+        key: String, rootID: UUID, turnID: UUID, title: String?, prompt: String?, model: String?, effort: String?,
+        remoteID: String?
     ) {
         guard let childID = agentSessions[AgentRef(parentID: rootID, turnID: turnID, key: key)] else { return }
         modify(childID) { s in
@@ -735,7 +864,8 @@ enum Shortcut: String, CaseIterable {
             {
                 s.turns[lastIndex].question = prompt
             }
-            if let model, !model.isEmpty { s.turns[lastIndex].model = model }
+            if let model, !model.isEmpty { s.turns[lastIndex].model = displayModel(model, provider: s.provider) }
+            if let effort, !effort.isEmpty { s.turns[lastIndex].effort = effort }
             if let remoteID, !remoteID.isEmpty { s.turns[lastIndex].remoteID = remoteID }
         }
         schedule(childID)
@@ -885,6 +1015,13 @@ enum Shortcut: String, CaseIterable {
         toolJobs.values.forEach { $0.stop() }
         jobs.values.forEach { $0.stop() }
         authProcesses.values.filter(\.isRunning).forEach { $0.terminate() }
+        authOutputs.values.forEach {
+            $0.fileHandleForReading.readabilityHandler = nil
+            try? $0.fileHandleForReading.close()
+        }
+        authOutputs.removeAll()
+        authInputs.values.forEach { try? $0.fileHandleForWriting.close() }
+        authInputs.removeAll()
         for id in Set(pending.keys).union(jobs.keys).union(agentSessions.values) { save(id) }
     }
 }

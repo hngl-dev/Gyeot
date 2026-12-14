@@ -94,13 +94,14 @@ final class SubagentTests: XCTestCase {
                 return false
             })
 
-        // 4. Subagent messages & tools MUST stay isolated from parent turn.
+        // 4. Subagent messages & tools MUST stay isolated from parent turn, and capture actual subagent model.
         events.removeAll()
         _ = try parser.consume(
             [
                 "type": "assistant", "parent_tool_use_id": "toolu_w1",
                 "message": [
                     "role": "assistant",
+                    "model": "claude-sonnet-5-5",
                     "content": [
                         ["type": "text", "text": "Before the fix, exactly the 8 new tests fail."],
                         [
@@ -110,6 +111,13 @@ final class SubagentTests: XCTestCase {
                     ],
                 ],
             ], emit: emit)
+        XCTAssertTrue(
+            events.contains {
+                if case .subagentUpdate(let id, _, _, let model, _, _) = $0 {
+                    return id == "toolu_w1" && model == "claude-sonnet-5-5"
+                }
+                return false
+            })
         _ = try parser.consume(
             [
                 "type": "user", "parent_tool_use_id": "toolu_w1", "agent_id": "task_1",
@@ -289,6 +297,7 @@ final class SubagentTests: XCTestCase {
                     "agentRole": "worker",
                     "preview": "FE 이슈 1 수정",
                     "model": "gpt-6.2-sol",
+                    "reasoningEffort": "xhigh",
                 ]
             ], emit: emit)
         if case .completed = r1 { XCTFail("Should not complete") }
@@ -366,6 +375,8 @@ final class SubagentTests: XCTestCase {
         }
         XCTAssertEqual(started.map(\.id), ["thread-sub-1", "thread-sub-2"])
         XCTAssertEqual(started[0].title, "Planck · worker")
+        XCTAssertEqual(started[0].model, "gpt-6.2-sol")
+        XCTAssertEqual(started[0].effort, "xhigh")
         XCTAssertTrue(
             events.contains {
                 if case .subagentFinished(let id, let state, let summary) = $0 {

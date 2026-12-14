@@ -166,12 +166,30 @@ struct SessionsView: View {
                         Button("복원") { if state.archive([s.id], false) { nav.reset() } }.controlHover(.capsule)
                     }.padding(16).background(.white.opacity(0.045), in: .rect(cornerRadius: 18))
                 } else if s.active && !state.canStop(s.id), let parent = s.parentID {
+                    let activeTurn = s.turns.last
+                    let parentTurn = tree.all[parent]?.turns.last
+                    let rawModel = activeTurn?.model.isEmpty == false ? (activeTurn?.model ?? "") : (parentTurn?.model ?? "")
+                    let modelLabel = rawModel.isEmpty ? s.provider.rawValue : state.displayModel(rawModel, provider: s.provider)
+                    let effortRaw = (activeTurn?.effort?.isEmpty == false ? activeTurn?.effort : parentTurn?.effort) ?? ""
+                    let effortText = effortRaw.isEmpty ? "" : effortRaw.effortName
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
-                        Text("상위 세션에서 실행 중인 하위 작업자입니다").foregroundStyle(.secondary)
-                        Spacer()
+                        Text("상위 세션에서 실행 중인 하위 작업자입니다").foregroundStyle(.secondary).lineLimit(1)
+                        Spacer(minLength: 8)
+                        HStack(spacing: 5) {
+                            ProviderLogo(provider: s.provider, size: 14)
+                            Text(modelLabel).lineLimit(1).truncationMode(.middle)
+                            if !effortText.isEmpty {
+                                Text(effortText).foregroundStyle(.secondary)
+                            }
+                        }
+                        .font(.system(size: 12.5))
+                        .padding(.horizontal, 10).frame(height: 28)
+                        .background(.white.opacity(0.06), in: .capsule)
+                        .overlay { Capsule().strokeBorder(.white.opacity(0.08)).allowsHitTesting(false) }
+                        .help("하위 작업자가 사용 중인 모델과 추론 수준")
                         Button("상위 세션으로") { state.select(parent) }.controlHover(.capsule)
-                    }.padding(16).background(.white.opacity(0.045), in: .rect(cornerRadius: 18))
+                    }.padding(.horizontal, 16).padding(.vertical, 12).background(.white.opacity(0.045), in: .rect(cornerRadius: 18))
                 } else {
                     SessionComposer(state: state).zIndex(-1)
                 }
@@ -245,6 +263,7 @@ struct SessionComposer: View {
 struct ChildSessions: View {
     @ObservedObject var state: Workspace
     let rows: [Conversation]
+    @State private var headerHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduced
     var body: some View {
         VStack(spacing: 0) {
@@ -261,53 +280,88 @@ struct ChildSessions: View {
                     if active > 0 { Text("\(active)개 진행 중").foregroundStyle(.blue) }
                     Image(systemName: "chevron.right").font(.caption).rotationEffect(
                         .degrees(state.showChildren ? 90 : 0))
-                }.contentShape(.rect).padding(.horizontal, 14).frame(height: 36)
-            }.buttonStyle(.plain).controlHover()
+                }
+                .padding(.horizontal, 10).frame(height: 34)
+                .background(
+                    .white.opacity(headerHovered ? 0.065 : 0),
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                )
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain).actionPointer()
+            .onHover { headerHovered = $0 }
+            .animation(reduced ? nil : .easeOut(duration: 0.12), value: headerHovered)
+            .padding(.horizontal, 5).padding(.top, 5).padding(.bottom, state.showChildren ? 4 : 5)
             if state.showChildren {
+                Rectangle().fill(.white.opacity(0.06)).frame(height: 1).padding(.horizontal, 12)
                 ScrollView {
-                    VStack(spacing: 0) {
+                    VStack(spacing: 2) {
                         ForEach(rows) { child in
-                            HStack(spacing: 6) {
-                                Button {
-                                    state.select(child.id)
-                                } label: {
-                                    HStack(spacing: 9) {
-                                        SessionStatus(session: child)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(child.title).lineLimit(1)
-                                            Text(
-                                                child.active
-                                                    ? (child.turns.last?.currentActivity ?? child.statusText)
-                                                    : (child.turns.last?.summary ?? child.draft)
-                                            ).font(.caption)
-                                                .foregroundStyle(.secondary).lineLimit(1)
-                                        }
-                                        Spacer()
-                                        Text(child.statusText).foregroundStyle(.secondary).font(.caption)
-                                    }.contentShape(.rect)
-                                }.buttonStyle(.plain).controlHover()
-                                if child.active {
-                                    if state.canStop(child.id) {
-                                        IconButton(symbol: "stop.circle", label: "작업 중지") { state.stop(child.id) }
-                                    } else {
-                                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                } else if child.turns.last?.stage == .done && !state.index.archived(state.selected) {
-                                    IconButton(symbol: "arrow.up.left", label: "결과를 상위 세션 입력창에 넣기") {
-                                        state.insertResult(child)
-                                    }
-                                    .disabled(state.current.active)
-                                } else {
-                                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
-                                }
-                            }.padding(.horizontal, 14).frame(height: 46)
+                            ChildSessionRow(state: state, child: child)
                         }
-                    }
-                }.frame(height: min(CGFloat(rows.count * 46), 138)).padding(.bottom, 6)
+                    }.padding(.horizontal, 5).padding(.vertical, 5)
+                }.frame(height: min(CGFloat(rows.count) * 54 + 10, 172))
             }
         }.font(.system(size: 13)).background(.white.opacity(0.038), in: .rect(cornerRadius: 16))
             .background(Color(white: 0.096).opacity(0.86), in: .rect(cornerRadius: 16))
             .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.06)).allowsHitTesting(false) }
+    }
+}
+
+private struct ChildSessionRow: View {
+    @ObservedObject var state: Workspace
+    let child: Conversation
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    private var showsActionButton: Bool {
+        (child.active && state.canStop(child.id))
+            || (!child.active && child.turns.last?.stage == .done && !state.index.archived(state.selected))
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button {
+                state.select(child.id)
+            } label: {
+                HStack(spacing: 10) {
+                    SessionStatus(session: child)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(child.title).fontWeight(.medium).lineLimit(1)
+                        Text(
+                            child.active
+                                ? (child.turns.last?.currentActivity ?? child.statusText)
+                                : (child.turns.last?.summary ?? child.draft)
+                        ).font(.caption)
+                            .foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    Text(child.statusText).foregroundStyle(.secondary).font(.caption)
+                    if !showsActionButton {
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 8)
+                .contentShape(.rect)
+            }.buttonStyle(.plain).actionPointer()
+            if child.active && state.canStop(child.id) {
+                IconButton(symbol: "stop.circle", label: "작업 중지") { state.stop(child.id) }
+            } else if !child.active && child.turns.last?.stage == .done && !state.index.archived(state.selected) {
+                IconButton(symbol: "arrow.up.left", label: "결과를 상위 세션 입력창에 넣기") {
+                    state.insertResult(child)
+                }
+                .disabled(state.current.active)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(minHeight: 52)
+        .background(
+            .white.opacity(hovered ? 0.075 : 0),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .contentShape(.rect)
+        .onHover { hovered = $0 }
+        .animation(reduced ? nil : .easeOut(duration: 0.12), value: hovered)
     }
 }
 

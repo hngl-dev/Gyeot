@@ -130,7 +130,7 @@ public struct SharedConnection: Identifiable, Codable, Equatable, Sendable {
     }
     func descriptor(for provider: Provider, executable: String) throws -> Obj {
         guard valid, targets.contains(provider), provider != .codex else { throw ConnectionError.policy }
-        let acp = provider == .agy
+        let acp = provider.usesACP
         var r: Obj
         if let url {
             r = ["type": "http", "url": url]
@@ -222,7 +222,7 @@ public struct ToolRun: Sendable {
         }
         if !desktop.isEmpty {
             var m: Obj = ["command": exec, "args": try desktopArgs(p)]
-            if p == .agy {
+            if p.usesACP {
                 m["name"] = "panel_mac"
                 m["env"] = [Obj]()
             } else {
@@ -268,6 +268,14 @@ public struct ToolRun: Sendable {
     }
     var agyArgs: [String] {
         ["acp", "--stdio", "--disable-telemetry"] + (access == .full ? ["--dangerously-skip-permissions"] : [])
+    }
+
+    func grokArgs(_ choice: Choice) -> [String] {
+        var args = ["agent", "--no-leader", "-m", choice.model]
+        if !choice.effort.isEmpty { args += ["--effort", choice.effort] }
+        if access == .full { args += ["--always-approve"] }
+        args.append("stdio")
+        return args
     }
 
     func claudeArgs(_ choice: Choice, config: URL?) -> [String] {

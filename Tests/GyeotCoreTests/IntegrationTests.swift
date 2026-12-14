@@ -36,10 +36,14 @@ final class IntegrationTests: XCTestCase {
             XCTAssertEqual(try ToolRun().referenceInstructions(for: p), "")
         }
         XCTAssertEqual(try run.descriptors(.agy).first?["name"] as? String, "panel_mac")
+        XCTAssertEqual(try run.descriptors(.grok).first?["name"] as? String, "panel_mac")
+        XCTAssertEqual(try run.descriptors(.cursor).first?["name"] as? String, "panel_mac")
         XCTAssertEqual(try run.descriptors(.claude).first?["type"] as? String, "stdio")
         XCTAssertTrue(try run.codexArgs().contains { $0.hasPrefix("mcp_servers.panel_mac.args=") })
         XCTAssertEqual(try ToolRun().codexArgs(), ["app-server", "--stdio"])
         XCTAssertTrue(try ToolRun().descriptors(.agy).isEmpty)
+        XCTAssertTrue(try ToolRun().descriptors(.grok).isEmpty)
+        XCTAssertTrue(try ToolRun().descriptors(.cursor).isEmpty)
         XCTAssertTrue(try ToolRun().descriptors(.claude).isEmpty)
     }
 
@@ -147,6 +151,21 @@ final class IntegrationTests: XCTestCase {
             "sample http enabled https://private.test/example\nother stdio disabled cmd")
         XCTAssertEqual(tools.map(\.name), ["sample", "other"])
         XCTAssertEqual(tools.map(\.enabled), [true, false])
+        let grokTools = IntegrationCatalog.grokMCP(
+            "  reason-network: /Users/me/.reason/bin/reason-network mcp\n  legacy: /bin/x (disabled)\n")
+        XCTAssertEqual(grokTools.map(\.name), ["reason-network", "legacy"])
+        XCTAssertEqual(grokTools.map(\.enabled), [true, false])
+        let cursorTools = IntegrationCatalog.cursorMCP(
+            "Context7: ready\nFigma: requires_authentication\nOld: disabled\n")
+        XCTAssertEqual(cursorTools.map(\.name), ["Context7", "Figma", "Old"])
+        XCTAssertEqual(cursorTools.map(\.enabled), [true, false, false])
+        XCTAssertEqual(cursorTools[1].status, "로그인 필요")
+        XCTAssertEqual(
+            ToolRun(access: .full).grokArgs(Choice("grok-4.6", "high")),
+            ["agent", "--no-leader", "-m", "grok-4.6", "--effort", "high", "--always-approve", "stdio"])
+        XCTAssertEqual(
+            ToolRun(access: .confirm).grokArgs(Choice("grok-4.6")),
+            ["agent", "--no-leader", "-m", "grok-4.6", "stdio"])
     }
 
     func testApprovalsAreSingleUseAndUnknownRequestsFailClosed() throws {
