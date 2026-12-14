@@ -91,6 +91,9 @@ struct ThreadLine: View {
                             if session.active || session.unread == true || session.turns.last?.stage == .failed
                                 || session.turns.last?.stage == .uncertain
                             {
+                                if !children.isEmpty && session.active {
+                                    Text("\(children.count)").monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                                }
                                 if session.parentID == nil || !children.isEmpty { SessionStatus(session: session) }
                             } else if !children.isEmpty {
                                 if children.contains(where: \.active) { ProgressView().controlSize(.mini) }
@@ -195,7 +198,7 @@ struct ThreadLine: View {
         MenuEntry(unread ? "읽음으로 표시" : "읽지 않음으로 표시", unread ? "envelope.open" : "envelope.badge") {
             state.edit([id]) { $0.unread = !unread }
         })
-    if session.active { rows.append(MenuEntry("작업 중지", "stop.circle") { state.stop(id) }) }
+    if state.canStop(id) { rows.append(MenuEntry("작업 중지", "stop.circle") { state.stop(id) }) }
     rows.append(
         MenuEntry(
             archived ? "보관함에서 복원" : "보관", archived ? "arrow.uturn.backward" : "archivebox", separated: true,

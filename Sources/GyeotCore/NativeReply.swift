@@ -64,6 +64,10 @@ enum NativeReply {
         guard let name = part["name"] as? String else { return nil }
         let input = part["input"] as? Obj ?? [:]
         if name == "Bash" { return commandName(input["command"]) }
+        if name == "Agent" || name == "Task" {
+            if let label = SubagentTitle.claude(input: input) { return "하위 에이전트 · " + label }
+            return "하위 에이전트"
+        }
         if let file = filename(input["file_path"]) { return name + " · " + file }
         return name.replacingOccurrences(of: "mcp__", with: "").replacingOccurrences(of: "__", with: " · ")
     }
@@ -259,56 +263,18 @@ extension ProviderClient {
         defer { child.close() }
         try child.json(Self.claudeMessage(prompt, photo: photo))
         update(.waiting)
-        var answer = ""
-        var currentBlock = ""
+        var parser = ClaudeStreamParser()
         while let message = try child.one() {
             try check()
-            if let id = message["session_id"] as? String { update(.remote(id)) }
-            switch message["type"] as? String {
-            case "control_request": try child.json(try NativeReply.claude(message, ask))
-            case "user":
-                if let parts = (message["message"] as? Obj)?["content"] as? [Obj],
-                    parts.contains(where: { $0["type"] as? String == "tool_result" })
-                {
-                    update(.toolFinished)
-                }
-            case "stream_event":
-                guard let event = message["event"] as? Obj else { continue }
-                if event["type"] as? String == "message_start" {
-                    update(.messageBoundary)
-                    currentBlock = ""
-                }
-                if let delta = event["delta"] as? Obj, let text = delta["text"] as? String {
-                    currentBlock += text
-                    update(.text(currentBlock))
-                }
-            case "assistant":
-                if let obj = message["message"] as? Obj, let parts = obj["content"] as? [Obj] {
-                    let text = parts.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
-                        .joined(separator: "\n")
-                    if !text.isEmpty {
-                        answer = text
-                        update(.text(answer))
-                    }
-                    for part in parts where part["type"] as? String == "tool_use" {
-                        if let name = NativeReply.claudeActivity(part) {
-                            let command = part["name"] as? String == "Bash" ? (part["input"] as? Obj)?["command"] : nil
-                            update(.tool(name, preview: NativeReply.preview(command)))
-                        }
-                        answer = ""
-                        currentBlock = ""
-                    }
-                }
-            case "result":
-                guard message["is_error"] as? Bool != true, message["subtype"] as? String == "success" else {
-                    throw ConnectionError.classify(String(describing: message))
-                }
-                let text = message["result"] as? String ?? answer
-                guard !text.isEmpty else { throw ConnectionError.failed }
+            if message["type"] as? String == "control_request" {
+                try child.json(try NativeReply.claude(message, ask))
+                continue
+            }
+            if case .result(let text) = try parser.consume(message, emit: update) {
                 return text
-            default: continue
             }
         }
+        if !parser.lastResult.isEmpty { return parser.lastResult }
         throw ConnectionError.classify(child.log.message)
     }
 
@@ -350,6 +316,7 @@ extension ProviderClient {
         update(.waiting)
         var text = ""
         var calls = Set<String>()
+        var subagentCalls = Set<String>()
         while let line = try child.one() {
             try check()
             if let method = line["method"] as? String, let p = line["params"] as? Obj {
@@ -369,18 +336,42 @@ extension ProviderClient {
                 if tag == "tool_call_update", let status = item["status"] as? String,
                     ["completed", "failed"].contains(status)
                 {
+                    if let callID = item["toolCallId"] as? String, subagentCalls.remove(callID) != nil {
+                        let summary = (item["rawOutput"] as? String)
+                            ?? (item["content"] as? [Obj])?.compactMap { ($0["content"] as? Obj)?["text"] as? String }
+                            .joined(separator: "\n")
+                        update(
+                            .subagentFinished(
+                                id: callID, state: status == "failed" ? .failed : .done,
+                                summary: summary?.trimmingCharacters(in: .whitespacesAndNewlines)))
+                    }
                     update(.toolFinished)
                 }
                 if tag == "tool_call", let id = item["toolCallId"] as? String, calls.insert(id).inserted {
                     text = ""
                     let file = (item["locations"] as? [Obj])?.first?["path"] as? String
                     let kind = item["kind"] as? String ?? "도구 호출"
-                    let command = kind == "execute" ? (item["rawInput"] as? Obj)?["command"] : nil
+                    let rawInput = item["rawInput"] as? Obj
+                    let title = item["title"] as? String ?? ""
+                    let isSubagent =
+                        kind == "invoke_subagent"
+                        || title.localizedCaseInsensitiveContains("subagent")
+                        || (rawInput?["TypeName"] != nil && rawInput?["Prompt"] != nil)
+                    if isSubagent {
+                        subagentCalls.insert(id)
+                        let agentTitle =
+                            SubagentTitle.clean(rawInput?["Role"] as? String)
+                            ?? SubagentTitle.clean(rawInput?["TypeName"] as? String)
+                            ?? SubagentTitle.clean(title) ?? "하위 에이전트"
+                        let agentPrompt = rawInput?["Prompt"] as? String ?? ""
+                        update(.subagentStarted(SubagentInfo(id: id, title: agentTitle, prompt: agentPrompt)))
+                    }
+                    let command = kind == "execute" ? rawInput?["command"] : nil
                     let label =
                         [
                             "read": "파일 읽기", "search": "파일 검색", "edit": "파일 변경",
                             "execute": NativeReply.commandName(command), "fetch": "웹 요청",
-                        ][kind] ?? kind
+                        ][kind] ?? (isSubagent ? "하위 에이전트" : kind)
                     update(
                         .tool(
                             label + (file.map { " · " + URL(fileURLWithPath: $0).lastPathComponent } ?? ""),

@@ -97,13 +97,20 @@ enum Shortcut: String, CaseIterable {
     @Published var notifications: Bool { didSet { prefs.set(notifications, forKey: "notifications") } }
     private let prefs: UserDefaults
     private let storage: LocalStore?
+    private struct AgentRef: Hashable {
+        let parentID: UUID
+        let turnID: UUID
+        let key: String
+    }
     private var jobs = [UUID: ProviderClient]()
+    private var agentSessions = [AgentRef: UUID]()
     private var pending = [UUID: DispatchWorkItem]()
     private var authProcesses = [Provider: Process]()
     private var scan = [Provider: UUID]()
     var onSession: (() -> Void)?, onPreferences: (() -> Void)?, onHide: (() -> Void)?, onPanel: (() -> Void)?,
         onLauncher: (() -> Void)?, onShortcut: (() -> Void)?, onCount: ((Int) -> Void)?
     var activeCount: Int { jobs.count }
+    func canStop(_ id: UUID) -> Bool { jobs[id] != nil && index.all[id]?.active == true }
     var current: Conversation { sessions.first { $0.id == selected } ?? sessions[0] }
     var choice: Choice { choice(for: current.provider) }
     var model: Model? { catalogs[current.provider]?.models.first { $0.id == choice.model } }
@@ -529,6 +536,7 @@ enum Shortcut: String, CaseIterable {
             $0.parentID = nil
             $0.sourceID = nil
             $0.stepKey = nil
+            $0.agentKey = nil
         }
     }
 
@@ -642,11 +650,174 @@ enum Shortcut: String, CaseIterable {
         guard let last = sessions.first(where: { $0.id == id })?.turns.last, last.id == turnID, last.stage.active,
             last.stage != .cancelling
         else { return }
+        switch e {
+        case .subagentStarted(let info):
+            startSubagent(info, rootID: id, turnID: turnID)
+            return
+        case .subagentUpdate(let key, let title, let prompt, let model, let remoteID):
+            updateSubagent(
+                key: key, rootID: id, turnID: turnID, title: title, prompt: prompt, model: model, remoteID: remoteID)
+            return
+        case .subagentEvent(let key, let inner):
+            ingestSubagent(inner, key: key, rootID: id, turnID: turnID)
+            return
+        case .subagentFinished(let key, let state, let summary):
+            finishSubagent(key: key, rootID: id, turnID: turnID, state: state, summary: summary)
+            return
+        default:
+            break
+        }
         var value = last
         if case .remote(let remote) = e, remote == value.remoteID { return }
         value.receive(e)
         modify(id) { $0.turns[$0.turns.count - 1] = value }
         schedule(id)
+    }
+    private func startSubagent(_ info: SubagentInfo, rootID: UUID, turnID: UUID) {
+        let ref = AgentRef(parentID: rootID, turnID: turnID, key: info.id)
+        if let existingID = agentSessions[ref], let i = sessions.firstIndex(where: { $0.id == existingID }) {
+            var s = sessions[i]
+            if (s.customTitle == nil || s.customTitle == "하위 에이전트") && !info.title.isEmpty {
+                s.customTitle = info.title
+            }
+            if !s.turns.isEmpty {
+                var last = s.turns[s.turns.count - 1]
+                if !last.stage.active {
+                    last.stage = .waiting
+                    last.completedAt = nil
+                    last.error = nil
+                }
+                if !info.prompt.isEmpty && (last.question.isEmpty || last.question == "하위 에이전트") {
+                    last.question = info.prompt
+                }
+                if !info.model.isEmpty && last.model.isEmpty { last.model = info.model }
+                s.turns[s.turns.count - 1] = last
+            }
+            s.changed = Date()
+            sessions[i] = s
+            schedule(existingID)
+            return
+        }
+        guard let root = sessions.first(where: { $0.id == rootID }) else { return }
+        let parentSessionID =
+            info.parentID.flatMap { agentSessions[AgentRef(parentID: rootID, turnID: turnID, key: $0)] } ?? rootID
+        var child = Conversation(root.provider, .chat)
+        child.parentID = parentSessionID
+        child.sourceID = turnID
+        child.agentKey = info.id
+        child.customTitle = info.title
+        child.project = root.project
+        var turn = Exchange(
+            .chat, info.prompt.isEmpty ? info.title : info.prompt,
+            model: info.model.isEmpty ? (root.turns.last?.model ?? "") : info.model)
+        turn.stage = .waiting
+        turn.started = Date()
+        turn.access = root.turns.last?.access
+        child.turns = [turn]
+        agentSessions[ref] = child.id
+        sessions.append(child)
+        folded.remove(parentSessionID.uuidString)
+        save(child.id)
+    }
+    private func updateSubagent(
+        key: String, rootID: UUID, turnID: UUID, title: String?, prompt: String?, model: String?, remoteID: String?
+    ) {
+        guard let childID = agentSessions[AgentRef(parentID: rootID, turnID: turnID, key: key)] else { return }
+        modify(childID) { s in
+            if let title, !title.isEmpty, s.customTitle == nil || s.customTitle == "하위 에이전트" {
+                s.customTitle = title
+            }
+            guard !s.turns.isEmpty else { return }
+            let lastIndex = s.turns.count - 1
+            if let prompt, !prompt.isEmpty,
+                s.turns[lastIndex].question.isEmpty || s.turns[lastIndex].question == "하위 에이전트"
+                    || s.turns[lastIndex].question == s.customTitle
+            {
+                s.turns[lastIndex].question = prompt
+            }
+            if let model, !model.isEmpty { s.turns[lastIndex].model = model }
+            if let remoteID, !remoteID.isEmpty { s.turns[lastIndex].remoteID = remoteID }
+        }
+        schedule(childID)
+    }
+    private func ingestSubagent(_ event: ProviderEvent, key: String, rootID: UUID, turnID: UUID) {
+        let ref = AgentRef(parentID: rootID, turnID: turnID, key: key)
+        if agentSessions[ref] == nil {
+            startSubagent(SubagentInfo(id: key, title: "하위 에이전트"), rootID: rootID, turnID: turnID)
+        }
+        guard let childID = agentSessions[ref],
+            let last = sessions.first(where: { $0.id == childID })?.turns.last, last.stage.active
+        else { return }
+        var value = last
+        if case .remote(let remote) = event, remote == value.remoteID { return }
+        value.receive(event)
+        modify(childID) { $0.turns[$0.turns.count - 1] = value }
+        schedule(childID)
+    }
+    private func finishSubagent(key: String, rootID: UUID, turnID: UUID, state: SubagentState, summary: String?) {
+        guard let childID = agentSessions[AgentRef(parentID: rootID, turnID: turnID, key: key)],
+            var last = sessions.first(where: { $0.id == childID })?.turns.last
+        else { return }
+        let cleanSummary = summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !last.stage.active {
+            if state == .done, let text = cleanSummary, !text.isEmpty, last.reply.isEmpty {
+                last.reply = text
+                modify(childID) { $0.turns[$0.turns.count - 1] = last }
+                save(childID)
+            }
+            return
+        }
+        last.completedAt = Date()
+        last.runningActivity = nil
+        switch state {
+        case .done:
+            let finalText =
+                last.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (cleanSummary ?? "") : last.reply
+            if !finalText.isEmpty {
+                last.finish(finalText)
+            } else {
+                last.stage = .done
+            }
+        case .failed:
+            last.stage = .failed
+            if let text = cleanSummary, !text.isEmpty {
+                if last.reply.isEmpty { last.reply = text } else { last.error = text }
+            }
+            if last.error == nil { last.error = "하위 에이전트 작업을 마치지 못했습니다." }
+        case .stopped:
+            last.stage = .stopped
+            if let text = cleanSummary, !text.isEmpty, last.reply.isEmpty { last.reply = text }
+        case .running:
+            last.stage = .waiting
+            last.completedAt = nil
+        }
+        modify(childID) { $0.turns[$0.turns.count - 1] = last }
+        save(childID)
+    }
+    private func finalizeSubagents(rootID: UUID, turnID: UUID, parentStage: Stage) {
+        let matching = agentSessions.keys.filter { $0.parentID == rootID && $0.turnID == turnID }
+        for ref in matching {
+            guard let childID = agentSessions.removeValue(forKey: ref),
+                var last = sessions.first(where: { $0.id == childID })?.turns.last, last.stage.active
+            else { continue }
+            last.completedAt = Date()
+            last.runningActivity = nil
+            switch parentStage {
+            case .done:
+                let text = last.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { last.finish(text) } else { last.stage = .done }
+            case .stopped:
+                last.stage = .stopped
+            case .uncertain:
+                last.stage = .uncertain
+                if last.error == nil { last.error = "상위 세션의 연결이 끊겨 결과를 확인할 수 없습니다." }
+            default:
+                last.stage = .failed
+                if last.error == nil { last.error = "상위 세션이 종료되어 하위 작업이 중단되었습니다." }
+            }
+            modify(childID) { $0.turns[$0.turns.count - 1] = last }
+            save(childID)
+        }
     }
     private func finish(
         _ result: Result<String, Error>, id: UUID, turnID: UUID, report: TurnChanges? = nil,
@@ -676,6 +847,7 @@ enum Shortcut: String, CaseIterable {
             }
         }
         save(id)
+        finalizeSubagents(rootID: id, turnID: turnID, parentStage: last.stage)
         if notifications && (!visible || selected != id) {
             let notice = UNMutableNotificationContent()
             notice.title = "AI 작업 패널"
@@ -713,7 +885,7 @@ enum Shortcut: String, CaseIterable {
         toolJobs.values.forEach { $0.stop() }
         jobs.values.forEach { $0.stop() }
         authProcesses.values.filter(\.isRunning).forEach { $0.terminate() }
-        for id in Set(pending.keys).union(jobs.keys) { save(id) }
+        for id in Set(pending.keys).union(jobs.keys).union(agentSessions.values) { save(id) }
     }
 }
 

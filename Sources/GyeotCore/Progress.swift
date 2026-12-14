@@ -71,6 +71,7 @@ extension Exchange {
             stage = .writing
         case .summary(let summary): reasoningSummary = summary
         case .diff(let diff): changes = TurnChanges(patch: diff)
+        case .subagentStarted, .subagentUpdate, .subagentEvent, .subagentFinished: break
         }
     }
 }

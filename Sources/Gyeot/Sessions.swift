@@ -165,6 +165,13 @@ struct SessionsView: View {
                         Spacer()
                         Button("복원") { if state.archive([s.id], false) { nav.reset() } }.controlHover(.capsule)
                     }.padding(16).background(.white.opacity(0.045), in: .rect(cornerRadius: 18))
+                } else if s.active && !state.canStop(s.id), let parent = s.parentID {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("상위 세션에서 실행 중인 하위 작업자입니다").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("상위 세션으로") { state.select(parent) }.controlHover(.capsule)
+                    }.padding(16).background(.white.opacity(0.045), in: .rect(cornerRadius: 18))
                 } else {
                     SessionComposer(state: state).zIndex(-1)
                 }
@@ -268,7 +275,11 @@ struct ChildSessions: View {
                                         SessionStatus(session: child)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(child.title).lineLimit(1)
-                                            Text(child.turns.last?.summary ?? child.draft).font(.caption)
+                                            Text(
+                                                child.active
+                                                    ? (child.turns.last?.currentActivity ?? child.statusText)
+                                                    : (child.turns.last?.summary ?? child.draft)
+                                            ).font(.caption)
                                                 .foregroundStyle(.secondary).lineLimit(1)
                                         }
                                         Spacer()
@@ -276,7 +287,11 @@ struct ChildSessions: View {
                                     }.contentShape(.rect)
                                 }.buttonStyle(.plain).controlHover()
                                 if child.active {
-                                    IconButton(symbol: "stop.circle", label: "작업 중지") { state.stop(child.id) }
+                                    if state.canStop(child.id) {
+                                        IconButton(symbol: "stop.circle", label: "작업 중지") { state.stop(child.id) }
+                                    } else {
+                                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                                    }
                                 } else if child.turns.last?.stage == .done && !state.index.archived(state.selected) {
                                     IconButton(symbol: "arrow.up.left", label: "결과를 상위 세션 입력창에 넣기") {
                                         state.insertResult(child)

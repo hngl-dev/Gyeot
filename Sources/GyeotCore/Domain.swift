@@ -214,6 +214,7 @@ public struct Conversation: Codable, Sendable, Identifiable {
     public var parentID: UUID?
     public var sourceID: UUID?
     public var stepKey: String?
+    public var agentKey: String?
     public var pinnedAt: Date?
     public var archived: Bool?
     public var unread: Bool?

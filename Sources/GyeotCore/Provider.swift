@@ -145,7 +145,29 @@ public enum ConnectionError: Error, LocalizedError {
         return .failed
     }
 }
-public enum ProviderEvent: Sendable {
+public enum SubagentState: String, Sendable, Equatable {
+    case running
+    case done
+    case failed
+    case stopped
+}
+
+public struct SubagentInfo: Sendable, Equatable {
+    public let id: String
+    public var parentID: String?
+    public var title: String
+    public var prompt: String
+    public var model: String
+    public init(id: String, parentID: String? = nil, title: String, prompt: String = "", model: String = "") {
+        self.id = id
+        self.parentID = parentID
+        self.title = title
+        self.prompt = prompt
+        self.model = model
+    }
+}
+
+public indirect enum ProviderEvent: Sendable {
     case waiting
     case text(String)
     case summary(String)
@@ -155,6 +177,10 @@ public enum ProviderEvent: Sendable {
     case toolFinished
     case messageBoundary
     case diff(String)
+    case subagentStarted(SubagentInfo)
+    case subagentUpdate(id: String, title: String? = nil, prompt: String? = nil, model: String? = nil, remoteID: String? = nil)
+    case subagentEvent(id: String, ProviderEvent)
+    case subagentFinished(id: String, state: SubagentState, summary: String? = nil)
 }
 public struct Catalog: Sendable {
     public let models: [Model]
@@ -620,10 +646,7 @@ public final class ProviderClient: @unchecked Sendable {
         if let tools, let input = turn["input"] as? [Obj] { turn["input"] = input + tools.codexReferences() }
         _ = try child.rpc(4, "turn/start", turn)
         update(.waiting)
-        var answer = ""
-        var summary = ""
-        var lastID = ""
-        var runningTools = Set<String>()
+        var parser = CodexStreamParser(mainThreadID: id)
         while let message = try child.one() {
             try check()
             guard let method = message["method"] as? String, let d = message["params"] as? Obj else { continue }
@@ -632,63 +655,8 @@ public final class ProviderClient: @unchecked Sendable {
                 try child.json(try NativeReply.codex(request, method, d, ask))
                 continue
             }
-            switch method {
-            case "turn/diff/updated":
-                if let patch = d["diff"] as? String { update(.diff(patch)) }
-            case "item/started":
-                guard let item = d["item"] as? Obj else { continue }
-                if item["type"] as? String == "agentMessage", item["phase"] as? String == "final_answer" {
-                    update(.messageBoundary)
-                    update(.finalAnswer)
-                    answer = ""
-                    lastID = item["id"] as? String ?? ""
-                } else if let title = NativeReply.activity(item) {
-                    if let key = item["id"] as? String { runningTools.insert(key) }
-                    let preview =
-                        item["type"] as? String == "commandExecution" ? NativeReply.preview(item["command"]) : nil
-                    update(.tool(title, preview: preview))
-                    answer = ""
-                }
-            case "item/agentMessage/delta":
-                let key = d["itemId"] as? String ?? ""
-                if key != lastID {
-                    update(.messageBoundary)
-                    answer = ""
-                    lastID = key
-                }
-                answer += d["delta"] as? String ?? ""
-                update(.text(answer))
-            case "item/reasoning/summaryTextDelta":
-                summary += d["delta"] as? String ?? ""
-                update(.summary(summary))
-            case "item/completed":
-                if let item = d["item"] as? Obj, let key = item["id"] as? String,
-                    runningTools.remove(key) != nil && runningTools.isEmpty
-                {
-                    update(.toolFinished)
-                }
-                if let item = d["item"] as? Obj, item["type"] as? String == "agentMessage",
-                    let text = item["text"] as? String
-                {
-                    if let key = item["id"] as? String, key != lastID {
-                        update(.messageBoundary)
-                        lastID = key
-                    }
-                    if item["phase"] as? String == "final_answer" { update(.finalAnswer) }
-                    answer = text
-                    update(.text(answer))
-                    if item["phase"] as? String == "commentary" {
-                        update(.messageBoundary)
-                        answer = ""
-                    }
-                }
-            case "turn/completed":
-                guard let turn = d["turn"] as? Obj, turn["status"] as? String == "completed" else {
-                    throw ConnectionError.classify(String(describing: d["turn"]))
-                }
+            if case .completed(let answer) = try parser.consume(method: method, params: d, emit: update) {
                 return answer
-            case "error": if d["willRetry"] as? Bool != true { throw ConnectionError.classify(String(describing: d)) }
-            default: break
             }
         }
         throw ConnectionError.disconnected
