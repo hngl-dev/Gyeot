@@ -1,6 +1,6 @@
 # Gyeot (곁)
 
-> A native, zero-dependency macOS floating AI workspace panel that unifies **Codex**, **Claude Code**, and **Antigravity** — with reasoning-effort control, Fast mode, `@MacApp` automation, shared MCP tools, `$skills`, and Git worktree branching.
+> A native, zero-dependency macOS floating AI workspace panel that unifies **Codex**, **Claude Code**, **Antigravity**, **Grok**, and **Cursor** — with in-app OAuth login, reasoning-effort control, Fast mode, `@MacApp` automation, shared MCP tools, `$skills`, and Git worktree branching.
 
 [English](README.md) · [한국어](README.ko.md)
 
@@ -14,7 +14,7 @@
 Most coding-agent workflows force you to bounce between terminal tabs, separate desktop apps, and disconnected MCP configs. **Gyeot** (*Korean for "beside you"*) sits quietly in your macOS menu bar and opens anywhere with a single chord (**Left ⇧ + Right ⌘**), giving you one fast, native panel across your local CLI agents.
 
 - **Zero third-party Swift dependencies** — Pure Swift (`~11.8K LOC`), SQLite-backed local session store (`~/Library/Application Support/Gyeot/Gyeot.sqlite`), built specifically for Apple Silicon & macOS 26+.
-- **One panel, three agents** — Switch seamlessly between **OpenAI Codex**, **Claude Code**, and **Antigravity** using your existing CLI logins (`codex login`, `claude auth login`, `agy login`). No OAuth token copying.
+- **One panel, five agents** — Switch seamlessly between **OpenAI Codex**, **Claude Code**, **Antigravity**, **Grok**, and **Cursor** with in-app OAuth login, account switching, and logout backed by each official CLI (`codex login`, `claude auth login`, `agy login`, `grok login --oauth`, `cursor-agent login`). No OAuth token copying.
 - **Granular reasoning & Fast mode** — Scrub through model-specific reasoning levels with a tactile slider, or toggle Codex **Fast mode** (`priority` / `fast` service tier) per request without mutating global CLI settings.
 - **Context-aware `@` and `$` mentions**:
   - `@MacApp` — Grant per-request Accessibility / Screen Recording control so agents can inspect, click, scroll, or read open Mac windows (with explicit approval prompts).
@@ -42,6 +42,8 @@ Most coding-agent workflows force you to bounce between terminal tabs, separate 
   - **Codex**: `codex login`
   - **Claude Code**: `claude auth login`
   - **Antigravity**: `agy login`
+  - **Grok**: `grok login --oauth`
+  - **Cursor**: `cursor-agent login`
 
 ---
 
@@ -88,7 +90,7 @@ DEST=/Applications/Gyeot.app SCRATCH=.build bash Scripts/build-app.sh
 
 ```text
 Sources/
-├── GyeotCore/      # Provider adapters (Codex, Claude, Antigravity), SQLite LocalStore,
+├── GyeotCore/      # Provider adapters (Codex, Claude, Antigravity, Grok, Cursor), SQLite LocalStore,
 │                   # shared MCP server bridge, session index, turn diffs, panel state
 └── Gyeot/          # Native SwiftUI/AppKit floating panel, session sidebar,
                     # Accessibility & ScreenCapture Mac control, ambient weather UI
