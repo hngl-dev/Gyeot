@@ -29,7 +29,7 @@
 
 ## 입력창에서 앱과 스킬 고르기
 
-[앱 선택 화면](../Gyeot-Apps.png) · [스킬 선택 화면](../Gyeot-Skills.png) · [계정별 연결 화면](../Gyeot-Connections.png)
+[앱 선택 화면](assets/Gyeot-Apps.png) · [스킬 선택 화면](assets/Gyeot-Skills.png) · [계정별 연결 화면](assets/Gyeot-Connections.png)
 
 빠른 입력창과 세션 창에서 똑같이 사용합니다. 문장 앞이나 공백 뒤에 `@` 또는 `$`를 쓰고 검색어를 이어 입력합니다. **↑ ↓**로 이동하고 **Enter**나 **Tab**으로 선택합니다. 항목을 클릭해도 됩니다. **Esc**는 목록만 닫습니다. 선택 후 한 번 더 Enter를 누르면 전송합니다.
 

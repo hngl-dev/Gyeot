@@ -28,7 +28,6 @@ Most coding-agent workflows force you to bounce between terminal tabs, separate 
 
 ## Screenshots
 
-<!-- Move Gyeot-Apps.png, Gyeot-Skills.png, Gyeot-Connections.png into assets/ and update the paths below -->
 | App & Window Control (`@`) | Skill Autocomplete (`$`) | Shared Connections |
 | :---: | :---: | :---: |
 | ![App Control](assets/Gyeot-Apps.png) | ![Skills](assets/Gyeot-Skills.png) | ![Connections](assets/Gyeot-Connections.png) |
